@@ -1284,6 +1284,37 @@ suite "WindowManager Event System Tests":
     check wm2.findWindowAt(pos(1, 1)).get().id == n2Id
     check wm2.getWindow(n2Id).get().zIndex > wm2.getWindow(mId).get().zIndex
 
+  test "focusWindow keeps a non-modal window below a visible modal":
+    let wm = newWindowManager()
+    let a = newWindow(rect(0, 0, 30, 30), "A")
+    let b = newWindow(rect(0, 0, 30, 30), "B")
+    let m = newWindow(rect(5, 5, 20, 20), "M", modal = true)
+    let aId = wm.addWindow(a)
+    let bId = wm.addWindow(b)
+    let mId = wm.addWindow(m)
+
+    check wm.focusWindow(aId)
+    check wm.focusedWindow == some(mId)
+    check wm.getVisibleWindows().mapIt(it.id) == @[bId, aId, mId]
+    check wm.findWindowAt(pos(6, 6)).get().id == mId
+
+    check wm.bringToFront(bId)
+    check wm.focusedWindow == some(mId)
+    check wm.getVisibleWindows().mapIt(it.id) == @[aId, bId, mId]
+
+    # Only windows on modalStack are exempt
+    a.modal = true
+    check wm.focusWindow(aId)
+    check wm.focusedWindow == some(mId)
+    check wm.getVisibleWindows()[^1] == m
+    a.modal = false
+
+    # Without a visible modal, focus moves and the window goes on top
+    m.hide()
+    check wm.focusWindow(aId)
+    check wm.focusedWindow == some(aId)
+    check a.zIndex > m.zIndex
+
   test "Minimized modal does not capture out-of-bounds clicks":
     # A minimized modal stays on `modalStack` (so it can be restored),
     # but it must not divert events: out-of-bounds clicks would otherwise

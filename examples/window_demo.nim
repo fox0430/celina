@@ -262,7 +262,10 @@ proc main() =
           let windows = app.getWindows()
           if windows.len > 0:
             let currentFocusedOpt = app.getFocusedWindowId()
-            if currentFocusedOpt.isSome():
+            let focusedOpt = app.getFocusedWindow()
+            if focusedOpt.isSome() and focusedOpt.get().modal:
+              demo.addMessage("Close the modal dialog first")
+            elif currentFocusedOpt.isSome():
               let currentId = currentFocusedOpt.get()
               # Find current window index
               var currentIndex = -1
