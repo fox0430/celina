@@ -96,35 +96,42 @@ proc splitIntoLines(text: string, maxWidth: int, wrap: Wrap): seq[string] =
       if line.displayWidth <= maxWidth:
         result.add(line)
       else:
-        # Word wrap this line
-        var words = line.split(' ')
-        var currentLine = ""
+        # Word wrap this line. The first row keeps the leading spaces unless
+        # they leave no room for the first word.
+        let indentLen = line.len - line.strip(trailing = false, chars = {' '}).len
+        var currentLine = line[0 ..< indentLen]
+        var rowStart = true
         let firstLine = result.len
 
-        for word in words:
+        for word in line[indentLen ..^ 1].split(' '):
           let testLine =
-            if currentLine.len == 0:
-              word
+            if rowStart:
+              currentLine & word
             else:
               currentLine & " " & word
           if testLine.displayWidth <= maxWidth:
             currentLine = testLine
           else:
             # The word does not fit on the current line; flush it first.
-            if currentLine.len > 0:
+            if not rowStart:
               result.add(currentLine)
-              currentLine = ""
+            # The indentation, kept when the word is split anyway.
+            let indent = if rowStart: currentLine else: ""
+            currentLine = ""
             if word.displayWidth <= maxWidth:
               currentLine = word
             else:
               # The word alone is wider than a whole line. Break it across
               # lines instead of dropping the overflow; the trailing chunk
               # stays current so the next word can join it.
-              let chunks = wrapByWidth(word, maxWidth)
+              var chunks = wrapByWidth(indent & word, maxWidth)
+              if indent.len > 0 and chunks.len > 0 and chunks[0].len <= indent.len:
+                chunks = wrapByWidth(word, maxWidth)
               for i in 0 ..< max(chunks.len - 1, 0):
                 result.add(chunks[i])
               if chunks.len > 0:
                 currentLine = chunks[^1]
+          rowStart = currentLine.len == 0
 
         # A line that produced no rows still takes one, as in NoWrap.
         if currentLine.len > 0 or result.len == firstLine:

@@ -109,6 +109,18 @@ suite "Text Widget Tests":
         check buf[0, 2].symbol == "b"
       check newText("a\n   \nb", wrap = WordWrap).getMinSize() == size(1, 3)
 
+    test "WordWrap keeps the indentation of a wrapped line on its first row":
+      check splitIntoLines("  indented line here", 12, WordWrap) ==
+        @["  indented", "line here"]
+      check splitIntoLines("  ab cd", 5, WordWrap) == @["  ab", "cd"]
+      # The indentation is dropped when it leaves no room for the first word.
+      check splitIntoLines("    abc de", 6, WordWrap) == @["abc de"]
+      check splitIntoLines("    abcdefg h", 4, WordWrap) == @["abcd", "efg", "h"]
+      # A word that is split anyway keeps the indentation.
+      check splitIntoLines("  abcdefgh", 6, WordWrap) == @["  abcd", "efgh"]
+      check splitIntoLines(" あい", 2, WordWrap) == @["あ", "い"]
+      check splitIntoLines("        ", 4, WordWrap) == @[""]
+
     test "wrapByWidth keeps a ZWJ emoji cluster whole and measures it by cluster":
       # Regression: the family "👨‍👩‍👧" is one 2-column grapheme cluster. The old
       # per-code-point width summed it to 6 and split at rune boundaries, so it
