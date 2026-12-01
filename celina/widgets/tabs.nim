@@ -245,12 +245,8 @@ proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
       else:
         widget.tabStyle.inactiveStyle
 
-    # Bounds check before writing
-    let finalString =
-      if padded.len > 0:
-        padded.truncateToWidth(width)
-      else:
-        " "
+    # The last tab that starts inside the area is cut at its right edge.
+    let finalString = padded.truncateToWidth(min(width, area.x + area.width - x))
     if x >= 0 and y >= 0 and x < buf.area.width and y < buf.area.height and
         finalString.len > 0:
       buf.setString(x, y, finalString, style, tabWidth = 0)
