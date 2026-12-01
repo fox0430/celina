@@ -1001,6 +1001,21 @@ suite "List Widget Tests":
     # An unfocused empty list no longer consumes navigation keys.
     check listWidget.handleKeyEvent(KeyEvent(code: ArrowDown)) == erContinue
 
+  test "withItems without selectable items drops keyboard focus on the copy":
+    var blurCount = 0
+    var listWidget = list(@["A", "B"])
+    listWidget.onBlur = proc() =
+      blurCount.inc()
+    listWidget.setFocus(true)
+    let copied = listWidget.withItems(
+      @[newListItem("x", selectable = false), newListItem("y", selectable = false)]
+    )
+    check not copied.canFocus()
+    check not copied.keyboardFocused
+    check copied.handleKeyEvent(KeyEvent(code: ArrowDown)) == erContinue
+    check listWidget.keyboardFocused
+    check blurCount == 0
+
   test "removeItem of the last selectable item drops keyboard focus":
     var blurCount = 0
     var listWidget = list(@["A"])
