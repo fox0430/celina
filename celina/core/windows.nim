@@ -296,11 +296,69 @@ proc refocusAwayFrom(wm: WindowManager, windowId: WindowId) =
     else:
       some(top.id)
 
+proc getWindow*(wm: WindowManager, windowId: WindowId): Option[Window] =
+  ## Get a window by ID
+  for window in wm.windows:
+    if window.id == windowId:
+      return some(window)
+  return none(Window)
+
+proc lowestVisibleModalZ(wm: WindowManager, first = 0): Option[int] =
+  ## Lowest z of the visible modals from `modalStack[first]` up.
+  for i in first .. wm.modalStack.high:
+    let modal = wm.getWindow(wm.modalStack[i])
+    if modal.isSome() and modal.get().visible:
+      let z = modal.get().zIndex
+      if result.isNone() or z < result.get():
+        result = some(z)
+
+proc placeBelow(wm: WindowManager, window: Window, z: int) =
+  ## Put `window` at `z`, shifting the other windows at or above it up.
+  for w in wm.windows:
+    if w != window and w.zIndex >= z:
+      inc w.zIndex
+  window.zIndex = z
+
+proc focusWindow*(wm: WindowManager, windowId: WindowId): bool =
+  ## Focus a specific window.
+  ## Returns true if the window was found, false otherwise.
+  ##
+  ## Note: focusing a modal window does **not** push it onto `modalStack`.
+  ## Modal status is bound to `addWindow`/`removeWindow` only — `focusWindow`
+  ## just moves the focus pointer. (Prior versions re-asserted modal state
+  ## here; that behavior was removed to make the modal-stack the single
+  ## source of truth.)
+  ##
+  ## While a modal higher on `modalStack` is visible (any stacked modal, for
+  ## a window not on it), the window is only raised to just below the lowest
+  ## such modal and focus stays where it is (the top visible modal keeps
+  ## receiving events). This still returns true.
+  let windowOpt = wm.getWindow(windowId)
+  if windowOpt.isNone():
+    return false
+  let window = windowOpt.get()
+  let modalZ = wm.lowestVisibleModalZ(wm.modalStack.find(window.id) + 1)
+  if modalZ.isSome():
+    wm.placeBelow(window, modalZ.get())
+  else:
+    wm.focusAndRaise(window)
+  return true
+
 proc show*(window: Window) =
   ## Show the window. It takes focus only when no window has focus.
+  ##
+  ## Exception: a hidden modal on `modalStack` is placed as by `focusWindow`,
+  ## so it is raised and focused unless a higher modal on the stack is
+  ## visible.
+  let wasVisible = window.visible
   window.visible = true
-  if window.managerRef != nil and window.managerRef.focusedWindow.isNone():
-    window.managerRef.focusedWindow = some(window.id)
+  let wm = window.managerRef
+  if wm == nil:
+    return
+  if not wasVisible and window.id in wm.modalStack:
+    discard wm.focusWindow(window.id)
+  elif wm.focusedWindow.isNone():
+    wm.focusedWindow = some(window.id)
 
 proc hide*(window: Window) =
   ## Hide the window. A focused window hands focus to the highest visible
@@ -552,54 +610,6 @@ proc currentModal*(wm: WindowManager): Option[WindowId] {.inline.} =
     some(wm.modalStack[^1])
   else:
     none(WindowId)
-
-proc getWindow*(wm: WindowManager, windowId: WindowId): Option[Window] =
-  ## Get a window by ID
-  for window in wm.windows:
-    if window.id == windowId:
-      return some(window)
-  return none(Window)
-
-proc lowestVisibleModalZ(wm: WindowManager, first = 0): Option[int] =
-  ## Lowest z of the visible modals from `modalStack[first]` up.
-  for i in first .. wm.modalStack.high:
-    let modal = wm.getWindow(wm.modalStack[i])
-    if modal.isSome() and modal.get().visible:
-      let z = modal.get().zIndex
-      if result.isNone() or z < result.get():
-        result = some(z)
-
-proc placeBelow(wm: WindowManager, window: Window, z: int) =
-  ## Put `window` at `z`, shifting the other windows at or above it up.
-  for w in wm.windows:
-    if w != window and w.zIndex >= z:
-      inc w.zIndex
-  window.zIndex = z
-
-proc focusWindow*(wm: WindowManager, windowId: WindowId): bool =
-  ## Focus a specific window.
-  ## Returns true if the window was found, false otherwise.
-  ##
-  ## Note: focusing a modal window does **not** push it onto `modalStack`.
-  ## Modal status is bound to `addWindow`/`removeWindow` only — `focusWindow`
-  ## just moves the focus pointer. (Prior versions re-asserted modal state
-  ## here; that behavior was removed to make the modal-stack the single
-  ## source of truth.)
-  ##
-  ## While a modal higher on `modalStack` is visible (any stacked modal, for
-  ## a window not on it), the window is only raised to just below the lowest
-  ## such modal and focus stays where it is (the top visible modal keeps
-  ## receiving events). This still returns true.
-  let windowOpt = wm.getWindow(windowId)
-  if windowOpt.isNone():
-    return false
-  let window = windowOpt.get()
-  let modalZ = wm.lowestVisibleModalZ(wm.modalStack.find(window.id) + 1)
-  if modalZ.isSome():
-    wm.placeBelow(window, modalZ.get())
-  else:
-    wm.focusAndRaise(window)
-  return true
 
 proc addWindow*(wm: WindowManager, window: Window, autoFocus: bool = true): WindowId =
   ## Add a window to the manager and return its ID.
