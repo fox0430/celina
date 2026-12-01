@@ -792,6 +792,9 @@ proc withItems*(widget: List, items: seq[ListItem]): List =
   result.scrollOffset = 0
   if result.highlightedIndex >= 0:
     result.scrollIntoView(result.highlightedIndex)
+  # The copy shares onBlur with the source, whose focus did not change.
+  if not result.isFocusable():
+    result.keyboardFocused = false
 
 proc withSelectionMode*(widget: List, mode: SelectionMode): List =
   ## Create a copy with different selection mode
