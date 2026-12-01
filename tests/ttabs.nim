@@ -614,7 +614,7 @@ suite "Tabs Widget":
     buf.fill(buf.area, cell("#"))
     fiveTabs().render(rect(0, 0, 10, 1), buf)
     check buf[8, 0].symbol == " "
-    check buf[9, 0].symbol == "."
+    check buf[9, 0].symbol == "G"
     for x in 10 ..< 16:
       check buf[x, 0].symbol == "#"
 
@@ -629,7 +629,7 @@ suite "Tabs Widget":
     var tall = newBuffer(16, 3)
     tall.fill(tall.area, cell("#"))
     fiveTabs().withPosition(Bottom).render(rect(0, 0, 10, 3), tall)
-    check tall[9, 2].symbol == "."
+    check tall[9, 2].symbol == "G"
     for x in 10 ..< 16:
       check tall[x, 2].symbol == "#"
 
@@ -684,3 +684,27 @@ suite "Tabs Widget":
     check buf3[7, 0].symbol == " "
     for x in 8 ..< 16:
       check buf3[x, 0].symbol == "#"
+
+  test "Shrunk tab titles keep their first characters":
+    let tabs = newTabs(
+      @[
+        tab("Alpha", newText("")),
+        tab("Beta", newText("")),
+        tab("日本語", newText("")),
+        tab("Delta", newText("")),
+        tab("Eps", newText("")),
+      ]
+    )
+    proc row(buf: Buffer, w: int): string =
+      for x in 0 ..< w:
+        result.add buf[x, 0].symbol
+
+    # 4 cols per tab: a 2-col title
+    var buf = newBuffer(24, 1)
+    tabs.render(rect(0, 0, 24, 1), buf)
+    check row(buf, 24) == " A… │ B… │ 日 │ D… │ E… "
+
+    # 3 cols per tab: a 1-col title
+    buf = newBuffer(19, 1)
+    tabs.render(rect(0, 0, 19, 1), buf)
+    check row(buf, 19) == " A │ B │ … │ D │ E "

@@ -131,7 +131,7 @@ proc calculateTabWidths(
     return @[]
 
   let totalDividers = max(0, titles.len - 1) * dividerWidth
-  let minTabWidth = max(1, 3) # Minimum space for "..." but at least 1
+  let minTabWidth = 3 # Padding plus one column for the title
   var widths = newSeq[int](titles.len)
 
   # Handle extreme cases
@@ -184,10 +184,16 @@ proc truncateTitle(title: string, width: int): string =
   if title.displayWidth <= width:
     return title
 
-  if width <= 3:
-    return "...".truncateToWidth(width)
+  if width <= 0:
+    return ""
 
-  title.truncateToWidth(width - 3) & "..."
+  let cut = title.truncateToWidth(width - 1)
+  if cut.len == 0:
+    # No room for the ellipsis: show the first character alone when it fits
+    let head = title.truncateToWidth(width)
+    return if head.len > 0: head else: "…"
+
+  cut & "…"
 
 proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
   ## Render the tab bar and return the height used
