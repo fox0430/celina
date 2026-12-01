@@ -876,6 +876,56 @@ suite "Table Widget Tests":
       t.highlightedIndex == 20
       calls.len == 0
 
+  test "page moves stop at the nearest selectable row before an unselectable end":
+    var rows = (0 ..< 100).mapIt(tableRow(@[$it]))
+    rows[0].selectable = false
+    rows[99].selectable = false
+    var t = newTable(@[column("A")], rows)
+    var buf = newBuffer(10, 14)
+    t.render(buf.area, buf)
+    require t.visibleRowCount == 10
+
+    t.scrollOffset = 90
+    t.highlightedIndex = 96
+    t.pageDown()
+    check:
+      t.scrollOffset == 90
+      t.highlightedIndex == 98
+
+    t.scrollOffset = 0
+    t.highlightedIndex = 3
+    t.pageUp()
+    check:
+      t.scrollOffset == 0
+      t.highlightedIndex == 1
+
+    var head = (0 ..< 100).mapIt(tableRow(@[$it]))
+    for i in 13 ..< 100:
+      head[i].selectable = false
+    var short = newTable(@[column("A")], head)
+    short.render(buf.area, buf)
+    short.highlightedIndex = 10
+    short.pageDown()
+    check:
+      short.scrollOffset == 5
+      short.highlightedIndex == 12
+
+    var tail = (0 ..< 100).mapIt(tableRow(@[$it]))
+    for i in 0 ..< 87:
+      tail[i].selectable = false
+    var tailTable = newTable(@[column("A")], tail)
+    var calls: seq[int]
+    tailTable.onHighlight = proc(index: int) =
+      calls.add(index)
+    tailTable.render(buf.area, buf)
+    tailTable.scrollOffset = 90
+    tailTable.highlightedIndex = 89
+    tailTable.pageUp()
+    check:
+      tailTable.scrollOffset == 85
+      tailTable.highlightedIndex == 87
+      calls == @[87]
+
   test "page moves recover a highlighted index past the last row":
     var t = newTable(@[column("A")], (0 ..< 10).mapIt(tableRow(@[$it])))
     var buf = newBuffer(10, 14)
