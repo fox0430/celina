@@ -123,12 +123,14 @@ proc prevTab*(widget: Tabs) =
     widget.activeIndex = (widget.activeIndex - 1 + widget.tabs.len) mod widget.tabs.len
 
 # Helper functions for rendering
-proc calculateTabWidths(titles: seq[string], availableWidth: int): seq[int] =
+proc calculateTabWidths(
+    titles: seq[string], availableWidth: int, dividerWidth: int
+): seq[int] =
   ## Calculate the width for each tab
   if titles.len == 0 or availableWidth <= 0:
     return @[]
 
-  let totalDividers = max(0, titles.len - 1)
+  let totalDividers = max(0, titles.len - 1) * dividerWidth
   let minTabWidth = max(1, 3) # Minimum space for "..." but at least 1
   var widths = newSeq[int](titles.len)
 
@@ -194,7 +196,8 @@ proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
     return 0
 
   let titles = widget.tabs.mapIt(it.title)
-  let widths = calculateTabWidths(titles, area.width)
+  let dividerWidth = widget.tabStyle.dividerChar.displayWidth
+  let widths = calculateTabWidths(titles, area.width, dividerWidth)
 
   # Safety check for widths array
   if widths.len != titles.len:
@@ -253,12 +256,12 @@ proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
 
     x += width
 
-    # Draw divider with bounds checking
-    if i < widget.tabs.len - 1 and x >= 0 and y >= 0 and x < area.x + area.width and
-        x < buf.area.width and y < buf.area.height and
-        widget.tabStyle.dividerChar.len > 0:
-      buf.setString(x, y, widget.tabStyle.dividerChar, widget.tabStyle.borderStyle)
-      x += 1
+    if i < widget.tabs.len - 1 and dividerWidth > 0:
+      let divider =
+        widget.tabStyle.dividerChar.truncateToWidth(max(0, area.x + area.width - x))
+      if divider.len > 0 and x >= 0 and x < buf.area.width:
+        buf.setString(x, y, divider, widget.tabStyle.borderStyle, tabWidth = 0)
+      x += dividerWidth
 
   return 1
 
@@ -461,7 +464,8 @@ proc tabIndexAt*(widget: Tabs, area: Rect, x, y: int): int =
   if bar.width <= 0 or bar.height <= 0 or not bar.contains(x, y):
     return -1
   let titles = widget.tabs.mapIt(it.title)
-  let widths = calculateTabWidths(titles, area.width)
+  let dividerWidth = widget.tabStyle.dividerChar.displayWidth
+  let widths = calculateTabWidths(titles, area.width, dividerWidth)
   if widths.len != widget.tabs.len:
     return -1
   var cur = area.x
@@ -469,11 +473,11 @@ proc tabIndexAt*(widget: Tabs, area: Rect, x, y: int): int =
     if x >= cur and x < cur + w:
       return i
     cur += w
-    # Divider cell between tabs is not part of any tab.
+    # Divider cells between tabs are not part of any tab.
     if i < widget.tabs.len - 1:
-      if x == cur:
+      if x >= cur and x < cur + dividerWidth:
         return -1
-      cur += 1
+      cur += dividerWidth
   -1
 
 method handleEvent*(widget: Tabs, event: Event, area: Rect): EventResult =
