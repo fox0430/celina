@@ -228,8 +228,9 @@ template defineWindowDelegation*(AppT: untyped) =
     ## The first window added is always auto-focused, and modal windows are
     ## always focused regardless of `autoFocus`. The default (`autoFocus = true`)
     ## takes focus on add; pass `false` to add a non-modal window without
-    ## disturbing the current focus. See `WindowManager.addWindow` for the
-    ## full semantics.
+    ## disturbing the current focus. While a modal is visible, a non-modal
+    ## window is stacked below it and does not take focus. See
+    ## `WindowManager.addWindow` for the full semantics.
     if not app.state.windowMode:
       app.enableWindowMode()
     app.state.renderRequest = true

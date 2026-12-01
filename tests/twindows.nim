@@ -1,6 +1,6 @@
 ## Tests for window management system
 
-import std/[unittest, options, strutils]
+import std/[unittest, options, strutils, sequtils]
 
 import ../celina/core/[geometry, buffer, colors, events]
 
@@ -1260,6 +1260,29 @@ suite "WindowManager Event System Tests":
     discard wm.focusWindow(m2Id)
     check wm.removeWindow(m2Id)
     check wm.focusedWindow == some(baseId)
+
+  test "A window added while a modal is open stays below it":
+    let wm = newWindowManager()
+    let baseId = wm.addWindow(newWindow(rect(0, 0, 30, 30), "Base"))
+    let m1Id = wm.addWindow(newWindow(rect(5, 5, 20, 20), "M1", modal = true))
+    let m2Id = wm.addWindow(newWindow(rect(8, 8, 10, 10), "M2", modal = true))
+    let nId = wm.addWindow(newWindow(rect(0, 0, 30, 30), "N"))
+
+    check wm.focusedWindow == some(m2Id)
+    check wm.getVisibleWindows().mapIt(it.id) == @[baseId, nId, m1Id, m2Id]
+    check wm.findWindowAt(pos(6, 6)).get().id == m1Id
+
+    # A hidden modal does not apply: N2 goes on top and takes focus
+    let wm2 = newWindowManager()
+    let baseId2 = wm2.addWindow(newWindow(rect(0, 0, 30, 30), "Base"))
+    let m = newWindow(rect(5, 5, 20, 20), "M", modal = true)
+    let mId = wm2.addWindow(m)
+    m.minimize()
+    discard wm2.focusWindow(baseId2)
+    let n2Id = wm2.addWindow(newWindow(rect(0, 0, 30, 30), "N2"))
+    check wm2.focusedWindow == some(n2Id)
+    check wm2.findWindowAt(pos(1, 1)).get().id == n2Id
+    check wm2.getWindow(n2Id).get().zIndex > wm2.getWindow(mId).get().zIndex
 
   test "Minimized modal does not capture out-of-bounds clicks":
     # A minimized modal stays on `modalStack` (so it can be restored),
