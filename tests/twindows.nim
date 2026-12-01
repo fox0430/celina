@@ -1329,6 +1329,36 @@ suite "WindowManager Event System Tests":
     check wm.getVisibleWindows().mapIt(it.id) == @[nId, m1Id, m2Id]
     check wm.findWindowAt(pos(6, 6)).get().id == m2Id
 
+  test "Restoring a stacked modal raises and focuses it":
+    let wm = newWindowManager()
+    let n = newWindow(rect(0, 0, 30, 30), "N")
+    let m = newWindow(rect(5, 5, 20, 20), "M", modal = true)
+    let nId = wm.addWindow(n)
+    let mId = wm.addWindow(m)
+
+    m.minimize()
+    check wm.focusWindow(nId)
+    m.restore(rect(5, 5, 20, 20))
+    check wm.focusedWindow == some(mId)
+    check wm.getVisibleWindows().mapIt(it.id) == @[nId, mId]
+    check wm.findWindowAt(pos(6, 6)).get().id == mId
+
+    # Showing a visible modal again leaves the z-order alone
+    let mZ = m.zIndex
+    m.show()
+    check m.zIndex == mZ
+
+    # A lower nested modal shown under a visible top modal goes below it
+    let m1 = newWindow(rect(5, 5, 20, 20), "M1", modal = true)
+    let m1Id = wm.addWindow(m1)
+    let m2 = newWindow(rect(8, 8, 10, 10), "M2", modal = true)
+    let m2Id = wm.addWindow(m2)
+    m1.hide()
+    m1.zIndex = m2.zIndex + 1
+    m1.show()
+    check wm.focusedWindow == some(m2Id)
+    check wm.getVisibleWindows().mapIt(it.id)[^2 .. ^1] == @[m1Id, m2Id]
+
   test "Minimized modal does not capture out-of-bounds clicks":
     # A minimized modal stays on `modalStack` (so it can be restored),
     # but it must not divert events: out-of-bounds clicks would otherwise

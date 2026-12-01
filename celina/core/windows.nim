@@ -296,11 +296,23 @@ proc refocusAwayFrom(wm: WindowManager, windowId: WindowId) =
     else:
       some(top.id)
 
+proc focusWindow*(wm: WindowManager, windowId: WindowId): bool
+
 proc show*(window: Window) =
   ## Show the window. It takes focus only when no window has focus.
+  ##
+  ## Exception: a hidden modal on `modalStack` is placed as by `focusWindow`,
+  ## so it is raised and focused unless a higher modal on the stack is
+  ## visible.
+  let wasVisible = window.visible
   window.visible = true
-  if window.managerRef != nil and window.managerRef.focusedWindow.isNone():
-    window.managerRef.focusedWindow = some(window.id)
+  let wm = window.managerRef
+  if wm == nil:
+    return
+  if not wasVisible and window.id in wm.modalStack:
+    discard wm.focusWindow(window.id)
+  elif wm.focusedWindow.isNone():
+    wm.focusedWindow = some(window.id)
 
 proc hide*(window: Window) =
   ## Hide the window. A focused window hands focus to the highest visible
