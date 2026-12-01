@@ -252,6 +252,8 @@ proc removeItem*(widget: List, index: int) =
   if index >= 0 and index < widget.items.len:
     let wasHighlighted = index == widget.highlightedIndex
     widget.items.delete(index)
+    if index < widget.scrollOffset:
+      dec widget.scrollOffset
     # Adjust selection and highlight indices
     widget.selectedIndices = widget.selectedIndices.filterIt(it != index).mapIt(
         if it > index:

@@ -1083,6 +1083,19 @@ suite "List Widget Tests":
       listWidget.highlightedIndex == 20
       listWidget.scrollOffset == 16
 
+  test "Removing an item above the page keeps the same items on screen":
+    var listWidget = newList((0 ..< 40).mapIt(listItem($it)))
+    listWidget.visibleCount = 10
+    listWidget.highlightedIndex = 15
+    listWidget.scrollOffset = 12
+    for _ in 0 ..< 10:
+      listWidget.removeItem(0)
+    check:
+      listWidget.highlightedIndex == 5
+      listWidget.scrollOffset == 2
+    listWidget.removeItem(3)
+    check listWidget.scrollOffset == 2
+
   test "setItems and withItems scroll to a first selectable item below the page":
     var items = (0 ..< 20).mapIt(listItem($it))
     for i in 0 ..< 10:

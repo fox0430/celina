@@ -1247,6 +1247,20 @@ suite "Table Widget Tests":
       t.highlightedIndex == 20
       t.scrollOffset == 17
 
+  test "Removing a row above the page keeps the same rows on screen":
+    var t = newTable(@[column("A")], (0 ..< 40).mapIt(tableRow(@[$it])))
+    var buf = newBuffer(10, 8)
+    t.render(buf.area, buf)
+    t.highlightedIndex = 15
+    t.scrollOffset = 12
+    for _ in 0 ..< 10:
+      t.removeRow(0)
+    check:
+      t.highlightedIndex == 5
+      t.scrollOffset == 2
+    t.removeRow(3)
+    check t.scrollOffset == 2
+
 suite "Table Scrollbar Tests":
   test "Scrollbar visibility conditions":
     # Test when scrollbar should and shouldn't appear

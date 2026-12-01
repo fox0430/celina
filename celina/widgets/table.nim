@@ -324,6 +324,8 @@ proc removeRow*(widget: Table, index: int) =
   if index >= 0 and index < widget.rows.len:
     let wasHighlighted = index == widget.highlightedIndex
     widget.rows.delete(index)
+    if index < widget.scrollOffset:
+      dec widget.scrollOffset
     # Adjust selection and highlight indices
     widget.selectedIndices = widget.selectedIndices.filterIt(it != index).mapIt(
         if it > index:
