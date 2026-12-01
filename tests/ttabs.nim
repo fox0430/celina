@@ -632,3 +632,55 @@ suite "Tabs Widget":
     check tall[9, 2].symbol == "."
     for x in 10 ..< 16:
       check tall[x, 2].symbol == "#"
+
+  test "Tab layout uses the display width of the divider":
+    var style = defaultTabStyle()
+    style.dividerChar = "｜"
+    let wide = newTabs(
+      @[
+        tab("Alpha", newText("")),
+        tab("Beta", newText("")),
+        tab("Gamma", newText("")),
+        tab("Delta", newText("")),
+      ],
+      tabStyle = style,
+    )
+    var buf = newBuffer(16, 1)
+    buf.fill(buf.area, cell("#"))
+    wide.render(rect(0, 0, 8, 1), buf)
+    check buf[1, 0].symbol == "｜"
+    check buf[4, 0].symbol == "｜"
+    # One col left for the last divider: it is not drawn.
+    for x in 7 ..< 16:
+      check buf[x, 0].symbol == "#"
+
+    let two = newTabs(@[tab("A", newText("")), tab("B", newText(""))], tabStyle = style)
+    let area = rect(0, 0, 20, 1)
+    check two.tabIndexAt(area, 2, 0) == 0
+    check two.tabIndexAt(area, 3, 0) == -1
+    check two.tabIndexAt(area, 4, 0) == -1
+    check two.tabIndexAt(area, 5, 0) == 1
+
+    style.dividerChar = ""
+    let packed = newTabs(
+      @[tab("A", newText("")), tab("B", newText("")), tab("C", newText(""))],
+      tabStyle = style,
+    )
+    let area2 = rect(0, 0, 12, 1)
+    var buf2 = newBuffer(12, 1)
+    packed.render(area2, buf2)
+    check buf2[4, 0].symbol == "B"
+    check buf2[7, 0].symbol == "C"
+    for x in 0 ..< 9:
+      check packed.tabIndexAt(area2, x, 0) == x div 3
+    check packed.tabIndexAt(area2, 9, 0) == -1
+
+    style.dividerChar = "\t"
+    let tabbed =
+      newTabs(@[tab("Alpha", newText("")), tab("Beta", newText(""))], tabStyle = style)
+    var buf3 = newBuffer(16, 1)
+    buf3.fill(buf3.area, cell("#"))
+    tabbed.render(rect(0, 0, 8, 1), buf3)
+    check buf3[7, 0].symbol == " "
+    for x in 8 ..< 16:
+      check buf3[x, 0].symbol == "#"
