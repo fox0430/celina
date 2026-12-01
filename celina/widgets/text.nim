@@ -135,7 +135,12 @@ proc splitIntoLines(text: string, maxWidth: int, wrap: Wrap): seq[string] =
       if line.displayWidth <= maxWidth:
         result.add(line)
       else:
-        result.add(wrapByWidth(line, maxWidth))
+        let chunks = wrapByWidth(line, maxWidth)
+        # A line that produced no rows still takes one, as in NoWrap.
+        if chunks.len == 0:
+          result.add("")
+        else:
+          result.add(chunks)
 
 proc alignLine(line: string, width: int, alignment: Alignment): string =
   ## Align a line within the given width
