@@ -560,20 +560,48 @@ proc getWindow*(wm: WindowManager, windowId: WindowId): Option[Window] =
       return some(window)
   return none(Window)
 
+proc lowestVisibleModalZ(wm: WindowManager): Option[int] =
+  for id in wm.modalStack:
+    let modal = wm.getWindow(id)
+    if modal.isSome() and modal.get().visible:
+      let z = modal.get().zIndex
+      if result.isNone() or z < result.get():
+        result = some(z)
+
+proc placeBelow(wm: WindowManager, window: Window, z: int) =
+  ## Put `window` at `z`, shifting the other windows at or above it up.
+  for w in wm.windows:
+    if w != window and w.zIndex >= z:
+      inc w.zIndex
+  window.zIndex = z
+
 proc focusWindow*(wm: WindowManager, windowId: WindowId): bool =
   ## Focus a specific window.
-  ## Returns true if the window was found and focused, false otherwise.
+  ## Returns true if the window was found, false otherwise.
   ##
   ## Note: focusing a modal window does **not** push it onto `modalStack`.
   ## Modal status is bound to `addWindow`/`removeWindow` only — `focusWindow`
   ## just moves the focus pointer. (Prior versions re-asserted modal state
   ## here; that behavior was removed to make the modal-stack the single
   ## source of truth.)
+  ##
+  ## While a modal on `modalStack` is visible, a window not on it is only
+  ## raised to just below the lowest visible modal and focus stays where it
+  ## is (the modal keeps receiving events). This still returns true.
   let windowOpt = wm.getWindow(windowId)
-  if windowOpt.isSome():
-    wm.focusAndRaise(windowOpt.get())
-    return true
-  return false
+  if windowOpt.isNone():
+    return false
+  let window = windowOpt.get()
+  let modalZ =
+    if window.id in wm.modalStack:
+      none(int)
+    else:
+      wm.lowestVisibleModalZ()
+  if modalZ.isSome():
+    wm.placeBelow(window, modalZ.get())
+  else:
+    wm.focusAndRaise(window)
+  return true
 
 proc addWindow*(wm: WindowManager, window: Window, autoFocus: bool = true): WindowId =
   ## Add a window to the manager and return its ID.
@@ -592,22 +620,14 @@ proc addWindow*(wm: WindowManager, window: Window, autoFocus: bool = true): Wind
   window.id = WindowId(wm.nextWindowId)
   inc wm.nextWindowId
 
-  var lowestModalZ = none(int)
-  if not window.modal:
-    for id in wm.modalStack:
-      let modal = wm.getWindow(id)
-      if modal.isSome() and modal.get().visible:
-        let z = modal.get().zIndex
-        if lowestModalZ.isNone() or z < lowestModalZ.get():
-          lowestModalZ = some(z)
+  let lowestModalZ =
+    if window.modal:
+      none(int)
+    else:
+      wm.lowestVisibleModalZ()
 
   if lowestModalZ.isSome():
-    # Make room below the modals
-    let z = lowestModalZ.get()
-    for w in wm.windows:
-      if w.zIndex >= z:
-        inc w.zIndex
-    window.zIndex = z
+    wm.placeBelow(window, lowestModalZ.get())
   else:
     # Above every window, including ones raised by focusWindow
     window.zIndex =
@@ -795,8 +815,9 @@ proc render*(wm: WindowManager, destBuffer: var Buffer) =
 # Utility functions
 
 proc bringToFront*(wm: WindowManager, windowId: WindowId): bool =
-  ## Bring a window to the front
-  ## Returns true if the window was found and brought to front, false otherwise
+  ## Bring a window to the front, as in `focusWindow` (a non-modal window
+  ## stays below a visible modal).
+  ## Returns true if the window was found, false otherwise
   wm.focusWindow(windowId) # focusWindow already brings to front
 
 proc sendToBack*(wm: WindowManager, windowId: WindowId) =
