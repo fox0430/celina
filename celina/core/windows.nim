@@ -83,7 +83,9 @@ type
     movable*: bool
     modal*: bool
 
-  WindowManager* = ref object ## Manages multiple windows and their interactions
+  WindowManager* = ref WindowManagerObj
+
+  WindowManagerObj = object ## Manages multiple windows and their interactions
     focusedWindow*: Option[WindowId]
       ## ID of the currently focused window, if any. Single source of truth
       ## for focus state; `Window.focused` is derived from this field.
@@ -96,6 +98,14 @@ type
       ## `removeWindow(id)` regardless of position.
 
 # Window ID utilities
+
+proc `=destroy`(wm: WindowManagerObj) =
+  # Detach windows that outlive the manager so `managerRef` never dangles
+  for w in wm.windows:
+    if w != nil:
+      w.managerRef = nil
+  `=destroy`(wm.windows)
+  `=destroy`(wm.modalStack)
 
 proc `==`*(a, b: WindowId): bool {.borrow.}
 proc `$`*(id: WindowId): string =
@@ -611,51 +621,6 @@ proc currentModal*(wm: WindowManager): Option[WindowId] {.inline.} =
   else:
     none(WindowId)
 
-proc addWindow*(wm: WindowManager, window: Window, autoFocus: bool = true): WindowId =
-  ## Add a window to the manager and return its ID.
-  ## The first window added is always auto-focused, and modal windows are
-  ## always focused regardless of `autoFocus` (a modal that is not focused
-  ## would silently grab events). For other windows, `autoFocus = true`
-  ## (default) takes focus; pass `false` to add without disturbing the
-  ## current focus. The new window is stacked above all others.
-  ##
-  ## Exception: while a modal on `modalStack` is visible, a non-modal window
-  ## is stacked just below the lowest visible modal and never takes focus
-  ## (the modal keeps receiving events).
-  ##
-  ## Modal windows are pushed onto `modalStack` so nested modals stack
-  ## correctly; the top of the stack receives events until removed.
-  window.id = WindowId(wm.nextWindowId)
-  inc wm.nextWindowId
-
-  let lowestModalZ =
-    if window.modal:
-      none(int)
-    else:
-      wm.lowestVisibleModalZ()
-
-  if lowestModalZ.isSome():
-    wm.placeBelow(window, lowestModalZ.get())
-  else:
-    # Above every window, including ones raised by focusWindow
-    window.zIndex =
-      if wm.windows.len > 0:
-        wm.windows.mapIt(it.zIndex).max + 1
-      else:
-        0
-
-  window.managerRef = wm
-  wm.windows.add(window)
-
-  if window.modal or wm.windows.len == 1 or (autoFocus and lowestModalZ.isNone()):
-    wm.focusedWindow = some(window.id)
-
-  # Push onto modal stack if the window is modal
-  if window.modal:
-    wm.modalStack.add(window.id)
-
-  return window.id
-
 proc removeWindow*(wm: WindowManager, windowId: WindowId): bool =
   ## Remove a window from the manager
   ## Returns true if the window was found and removed, false otherwise
@@ -689,6 +654,60 @@ proc removeWindow*(wm: WindowManager, windowId: WindowId): bool =
   wm.refocusAwayFrom(windowId)
 
   return true
+
+proc addWindow*(wm: WindowManager, window: Window, autoFocus: bool = true): WindowId =
+  ## Add a window to the manager and return its ID.
+  ## The first window added is always auto-focused, and modal windows are
+  ## always focused regardless of `autoFocus` (a modal that is not focused
+  ## would silently grab events). For other windows, `autoFocus = true`
+  ## (default) takes focus; pass `false` to add without disturbing the
+  ## current focus. The new window is stacked above all others.
+  ##
+  ## Exception: while a modal on `modalStack` is visible, a non-modal window
+  ## is stacked just below the lowest visible modal and never takes focus
+  ## (the modal keeps receiving events).
+  ##
+  ## Modal windows are pushed onto `modalStack` so nested modals stack
+  ## correctly; the top of the stack receives events until removed.
+  ##
+  ## Adding a window this manager already holds changes nothing and returns
+  ## its current ID. A window held by another manager is removed from that
+  ## manager first.
+  if window.managerRef == wm:
+    return window.id
+  if window.managerRef != nil:
+    discard window.managerRef.removeWindow(window.id)
+
+  window.id = WindowId(wm.nextWindowId)
+  inc wm.nextWindowId
+
+  let lowestModalZ =
+    if window.modal:
+      none(int)
+    else:
+      wm.lowestVisibleModalZ()
+
+  if lowestModalZ.isSome():
+    wm.placeBelow(window, lowestModalZ.get())
+  else:
+    # Above every window, including ones raised by focusWindow
+    window.zIndex =
+      if wm.windows.len > 0:
+        wm.windows.mapIt(it.zIndex).max + 1
+      else:
+        0
+
+  window.managerRef = wm
+  wm.windows.add(window)
+
+  if window.modal or wm.windows.len == 1 or (autoFocus and lowestModalZ.isNone()):
+    wm.focusedWindow = some(window.id)
+
+  # Push onto modal stack if the window is modal
+  if window.modal:
+    wm.modalStack.add(window.id)
+
+  return window.id
 
 proc getFocusedWindow*(wm: WindowManager): Option[Window] =
   ## Get the currently focused window
