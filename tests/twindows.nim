@@ -313,6 +313,52 @@ suite "WindowManager Tests":
     check wm.getVisibleWindows()[^1] == c
     check wm.findWindowAt(pos(6, 2)).get() == c
 
+  test "Adding a window twice keeps one entry":
+    let wm = newWindowManager()
+    let a = newWindow(rect(0, 0, 10, 5), "A")
+    let b = newWindow(rect(5, 0, 10, 5), "B")
+
+    let idA = wm.addWindow(a)
+    let idB = wm.addWindow(b)
+    check wm.addWindow(a) == idA
+    check wm.windows.len == 2
+    check b.zIndex > a.zIndex
+    check wm.focusedWindow == some(idB)
+
+    check wm.removeWindow(idA)
+    check wm.windows == @[b]
+
+  test "Adding a window held by another manager moves it":
+    let wm1 = newWindowManager()
+    let wm2 = newWindowManager()
+    let a = newWindow(rect(0, 0, 10, 5), "A")
+    let m = newWindow(rect(0, 0, 10, 5), "M", modal = true)
+
+    discard wm1.addWindow(a)
+    discard wm1.addWindow(m)
+    discard wm2.addWindow(m)
+
+    check wm1.windows == @[a]
+    check wm1.modalStack.len == 0
+    check wm1.focusedWindow == some(a.id)
+    check wm2.windows == @[m]
+    check m.manager == wm2
+    check m.focused
+
+  test "A window outliving its manager can be added to a new one":
+    proc addToTempManager(): Window =
+      let wm = newWindowManager()
+      result = newWindow(rect(0, 0, 10, 5), "A")
+      discard wm.addWindow(result)
+
+    let a = addToTempManager()
+    check a.manager.isNil
+
+    let wm = newWindowManager()
+    let id = wm.addWindow(a)
+    check wm.windows == @[a]
+    check wm.getWindow(id).get() == a
+
   test "focusWindow with invalid ID returns false":
     let wm = newWindowManager()
     let window = newWindow(rect(10, 10, 30, 15), "Test")
