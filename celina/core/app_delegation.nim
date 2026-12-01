@@ -251,8 +251,9 @@ template defineWindowDelegation*(AppT: untyped) =
     return none(Window)
 
   proc focusWindow*(app: AppT, windowId: WindowId): bool =
-    ## Focus a specific window. While a modal is visible, a non-modal window
-    ## is only raised to just below it and does not take focus.
+    ## Focus a specific window. While a modal higher on the modal stack is
+    ## visible (any stacked modal, for a window not on it), the window is only
+    ## raised to just below the lowest such modal and does not take focus.
     ## Returns true if the window was found, false otherwise
     if app.state.windowMode and not app.windowManager.isNil:
       result = app.windowManager.focusWindow(windowId)

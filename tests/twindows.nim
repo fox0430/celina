@@ -1315,6 +1315,20 @@ suite "WindowManager Event System Tests":
     check wm.focusedWindow == some(aId)
     check a.zIndex > m.zIndex
 
+  test "focusWindow keeps a lower nested modal below the top modal":
+    let wm = newWindowManager()
+    let n = newWindow(rect(0, 0, 30, 30), "N")
+    let m1 = newWindow(rect(2, 2, 20, 20), "M1", modal = true)
+    let m2 = newWindow(rect(5, 5, 10, 10), "M2", modal = true)
+    let nId = wm.addWindow(n)
+    let m1Id = wm.addWindow(m1)
+    let m2Id = wm.addWindow(m2)
+
+    check wm.focusWindow(m1Id)
+    check wm.focusedWindow == some(m2Id)
+    check wm.getVisibleWindows().mapIt(it.id) == @[nId, m1Id, m2Id]
+    check wm.findWindowAt(pos(6, 6)).get().id == m2Id
+
   test "Minimized modal does not capture out-of-bounds clicks":
     # A minimized modal stays on `modalStack` (so it can be restored),
     # but it must not divert events: out-of-bounds clicks would otherwise

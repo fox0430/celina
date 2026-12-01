@@ -560,9 +560,10 @@ proc getWindow*(wm: WindowManager, windowId: WindowId): Option[Window] =
       return some(window)
   return none(Window)
 
-proc lowestVisibleModalZ(wm: WindowManager): Option[int] =
-  for id in wm.modalStack:
-    let modal = wm.getWindow(id)
+proc lowestVisibleModalZ(wm: WindowManager, first = 0): Option[int] =
+  ## Lowest z of the visible modals from `modalStack[first]` up.
+  for i in first .. wm.modalStack.high:
+    let modal = wm.getWindow(wm.modalStack[i])
     if modal.isSome() and modal.get().visible:
       let z = modal.get().zIndex
       if result.isNone() or z < result.get():
@@ -585,18 +586,15 @@ proc focusWindow*(wm: WindowManager, windowId: WindowId): bool =
   ## here; that behavior was removed to make the modal-stack the single
   ## source of truth.)
   ##
-  ## While a modal on `modalStack` is visible, a window not on it is only
-  ## raised to just below the lowest visible modal and focus stays where it
-  ## is (the modal keeps receiving events). This still returns true.
+  ## While a modal higher on `modalStack` is visible (any stacked modal, for
+  ## a window not on it), the window is only raised to just below the lowest
+  ## such modal and focus stays where it is (the top visible modal keeps
+  ## receiving events). This still returns true.
   let windowOpt = wm.getWindow(windowId)
   if windowOpt.isNone():
     return false
   let window = windowOpt.get()
-  let modalZ =
-    if window.id in wm.modalStack:
-      none(int)
-    else:
-      wm.lowestVisibleModalZ()
+  let modalZ = wm.lowestVisibleModalZ(wm.modalStack.find(window.id) + 1)
   if modalZ.isSome():
     wm.placeBelow(window, modalZ.get())
   else:
@@ -815,8 +813,8 @@ proc render*(wm: WindowManager, destBuffer: var Buffer) =
 # Utility functions
 
 proc bringToFront*(wm: WindowManager, windowId: WindowId): bool =
-  ## Bring a window to the front, as in `focusWindow` (a non-modal window
-  ## stays below a visible modal).
+  ## Bring a window to the front, as in `focusWindow` (a window stays below
+  ## a visible modal higher on `modalStack`).
   ## Returns true if the window was found, false otherwise
   wm.focusWindow(windowId) # focusWindow already brings to front
 
