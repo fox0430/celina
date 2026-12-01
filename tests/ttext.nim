@@ -149,6 +149,16 @@ suite "Text Widget Tests":
       check line2HasContent
       check line3HasContent
 
+    test "CharWrap keeps a row for a line with nothing to draw":
+      for content in ["a\nあ\nb", "a\nあい\nb"]:
+        var buf = newBuffer(1, 3)
+        newText(content, wrap = CharWrap).render(rect(0, 0, 1, 3), buf)
+        check buf[0, 0].symbol == "a"
+        check buf[0, 1].symbol == " "
+        check buf[0, 2].symbol == "b"
+      check newText("a\nあ\nb", wrap = CharWrap).getPreferredSize(size(0, 5)) ==
+        size(0, 3)
+
   suite "Multiline Text":
     test "Render multiline text":
       let widget = newText("Line 1\nLine 2\nLine 3")
