@@ -596,3 +596,39 @@ suite "Tabs Widget":
     check buf[3, 0].symbol == "b"
     for x in 7 ..< 12:
       check buf[x, 0].symbol == "#"
+
+  test "Tab bar stays inside the area when the tabs do not fit":
+    proc fiveTabs(): Tabs =
+      newTabs(
+        @[
+          tab("Alpha", newText("")),
+          tab("Beta", newText("")),
+          tab("Gamma", newText("")),
+          tab("Delta", newText("")),
+          tab("Eps", newText("")),
+        ]
+      )
+
+    # Every tab gets 3 cols, so the third one starts at col 8 of 10.
+    var buf = newBuffer(16, 1)
+    buf.fill(buf.area, cell("#"))
+    fiveTabs().render(rect(0, 0, 10, 1), buf)
+    check buf[8, 0].symbol == " "
+    check buf[9, 0].symbol == "."
+    for x in 10 ..< 16:
+      check buf[x, 0].symbol == "#"
+
+    # Area not at the left edge: the third tab starts at col 11 of 3..11.
+    buf.fill(buf.area, cell("#"))
+    fiveTabs().render(rect(3, 0, 9, 1), buf)
+    check buf[11, 0].symbol == " "
+    for x in 12 ..< 16:
+      check buf[x, 0].symbol == "#"
+
+    # Bottom bar
+    var tall = newBuffer(16, 3)
+    tall.fill(tall.area, cell("#"))
+    fiveTabs().withPosition(Bottom).render(rect(0, 0, 10, 3), tall)
+    check tall[9, 2].symbol == "."
+    for x in 10 ..< 16:
+      check tall[x, 2].symbol == "#"
