@@ -269,18 +269,50 @@ proc getContentBuffer*(window: Window): Buffer =
   ## Get the window content buffer (always (0,0) based)
   window.buffer
 
+proc focusAndRaise(wm: WindowManager, window: Window) =
+  wm.focusedWindow = some(window.id)
+  window.zIndex = wm.windows.mapIt(it.zIndex).max + 1
+
+proc refocusAwayFrom(wm: WindowManager, windowId: WindowId) =
+  ## Move focus off `windowId` when it has focus: to the highest visible
+  ## modal (raised), else the topmost visible window (z-order kept), else
+  ## nothing.
+  if wm.focusedWindow != some(windowId):
+    return
+  for i in countdown(wm.modalStack.high, 0):
+    let id = wm.modalStack[i]
+    if id != windowId:
+      for w in wm.windows:
+        if w.id == id and w.visible:
+          wm.focusAndRaise(w)
+          return
+  var top: Window = nil
+  for w in wm.windows:
+    if w.id != windowId and w.visible and (top.isNil or w.zIndex > top.zIndex):
+      top = w
+  wm.focusedWindow =
+    if top.isNil:
+      none(WindowId)
+    else:
+      some(top.id)
+
 proc show*(window: Window) =
-  ## Show the window
+  ## Show the window. It takes focus only when no window has focus.
   window.visible = true
+  if window.managerRef != nil and window.managerRef.focusedWindow.isNone():
+    window.managerRef.focusedWindow = some(window.id)
 
 proc hide*(window: Window) =
-  ## Hide the window
+  ## Hide the window. A focused window hands focus to the highest visible
+  ## modal, else the topmost visible window.
   window.visible = false
+  if window.managerRef != nil:
+    window.managerRef.refocusAwayFrom(window.id)
 
 proc minimize*(window: Window) =
-  ## Minimize the window
+  ## Minimize the window. Focus moves as in `hide`.
   window.state = wsMinimized
-  window.visible = false
+  window.hide()
 
 proc maximize*(window: Window, screenArea: Rect) =
   ## Maximize the window to fill the screen area
@@ -290,11 +322,11 @@ proc maximize*(window: Window, screenArea: Rect) =
     window.updateContentArea()
 
 proc restore*(window: Window, originalArea: Rect) =
-  ## Restore window from minimized/maximized state
+  ## Restore window from minimized/maximized state. Focus as in `show`.
   window.state = wsNormal
-  window.visible = true
   window.area = originalArea
   window.updateContentArea()
+  window.show()
 
 proc setTitle*(window: Window, title: string) =
   ## Set window title
@@ -539,17 +571,7 @@ proc focusWindow*(wm: WindowManager, windowId: WindowId): bool =
   ## source of truth.)
   let windowOpt = wm.getWindow(windowId)
   if windowOpt.isSome():
-    let window = windowOpt.get()
-    wm.focusedWindow = some(windowId)
-
-    # Bring window to front (highest z-index) only when explicitly focusing
-    let maxZ =
-      if wm.windows.len > 0:
-        wm.windows.mapIt(it.zIndex).max
-      else:
-        0
-    window.zIndex = maxZ + 1
-
+    wm.focusAndRaise(windowOpt.get())
     return true
   return false
 
@@ -592,7 +614,8 @@ proc removeWindow*(wm: WindowManager, windowId: WindowId): bool =
   ##
   ## When a modal window is removed (whether top of stack or not), it is
   ## erased from `modalStack`. The next-highest remaining modal (if any)
-  ## becomes the new active modal.
+  ## becomes the new active modal. A focused window hands focus over as in
+  ## `hide`.
   var removed: Window = nil
   for i, w in wm.windows:
     if w.id == windowId:
@@ -614,20 +637,7 @@ proc removeWindow*(wm: WindowManager, windowId: WindowId): bool =
       wm.modalStack.delete(i)
       break
 
-  # Update focus if the focused window was removed
-  if wm.focusedWindow.isSome():
-    let focusedId = wm.focusedWindow.get()
-    if focusedId == windowId:
-      let topModal = wm.currentModal()
-      if topModal.isSome():
-        # Prefer the next active modal so focus and the modal stack
-        # stay in sync — otherwise focus could land on a window that
-        # the modal routing immediately overrides.
-        discard wm.focusWindow(topModal.get())
-      elif wm.windows.len > 0:
-        discard wm.focusWindow(wm.windows[^1].id) # Focus last window
-      else:
-        wm.focusedWindow = none(WindowId)
+  wm.refocusAwayFrom(windowId)
 
   return true
 

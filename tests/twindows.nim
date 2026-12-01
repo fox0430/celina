@@ -1180,6 +1180,87 @@ suite "WindowManager Event System Tests":
     check wm.currentModal().get() == m1Id
     check wm.focusedWindow.get() == m1Id # not `base.id`
 
+  test "Hiding or removing the focused window focuses the topmost visible one":
+    let wm = newWindowManager()
+    let a = newWindow(rect(0, 0, 10, 10), "A")
+    let b = newWindow(rect(0, 0, 10, 10), "B")
+    let c = newWindow(rect(0, 0, 10, 10), "C")
+    discard wm.addWindow(a)
+    let bId = wm.addWindow(b)
+    let cId = wm.addWindow(c)
+
+    var target = ""
+    for w in [a, b, c]:
+      w.setKeyHandler(
+        proc(w: Window, k: KeyEvent): bool =
+          target = w.title
+          true
+      )
+    let keyEvent = Event(kind: EventKind.Key, key: KeyEvent(code: KeyCode.Enter))
+
+    # A is raised by focus, so C is the topmost visible window after it
+    discard wm.focusWindow(a.id)
+    a.hide()
+    check wm.focusedWindow == some(cId)
+    discard wm.handleEvent(keyEvent)
+    check target == "C"
+
+    # Hiding a window without focus leaves focus alone
+    b.hide()
+    check wm.focusedWindow == some(cId)
+    b.show()
+
+    c.minimize()
+    check wm.focusedWindow == some(bId)
+
+    # A hidden window is skipped even when it was added last
+    a.show()
+    discard wm.focusWindow(bId)
+    check wm.removeWindow(bId)
+    check wm.focusedWindow == some(a.id)
+
+    a.hide()
+    check wm.focusedWindow.isNone()
+
+    # With nothing focused, a window shown again takes focus
+    a.restore(rect(0, 0, 10, 10))
+    check wm.focusedWindow == some(a.id)
+    c.show()
+    check wm.focusedWindow == some(a.id)
+
+  test "Moving focus off a hidden window keeps the z-order":
+    let wm = newWindowManager()
+    let main = newWindow(rect(0, 0, 20, 10), "Main")
+    let popup = newWindow(rect(2, 2, 5, 5), "Popup")
+    discard wm.addWindow(main)
+    discard wm.addWindow(popup)
+
+    popup.hide()
+    check wm.focusedWindow == some(main.id)
+    popup.show()
+    check wm.getVisibleWindows()[^1] == popup
+    check wm.focusedWindow == some(main.id)
+
+  test "Refocus skips a hidden modal":
+    let wm = newWindowManager()
+    let base = newWindow(rect(0, 0, 30, 30), "Base")
+    let m1 = newWindow(rect(5, 5, 20, 20), "M1", modal = true)
+    let m2 = newWindow(rect(10, 10, 10, 10), "M2", modal = true)
+    let baseId = wm.addWindow(base)
+    let m1Id = wm.addWindow(m1)
+    let m2Id = wm.addWindow(m2)
+
+    m2.hide()
+    check wm.focusedWindow == some(m1Id)
+
+    m1.hide()
+    check wm.focusedWindow == some(baseId)
+
+    m2.show()
+    discard wm.focusWindow(m2Id)
+    check wm.removeWindow(m2Id)
+    check wm.focusedWindow == some(baseId)
+
   test "Minimized modal does not capture out-of-bounds clicks":
     # A minimized modal stays on `modalStack` (so it can be restored),
     # but it must not divert events: out-of-bounds clicks would otherwise
