@@ -90,6 +90,32 @@ proc listItem*(text: string, style: Style): ListItem =
   ## Create a styled list item
   newListItem(text, some(style))
 
+proc firstSelectable(widget: List, first, last: int): int =
+  ## First selectable item in `first .. last`, or -1 when there is none.
+  var i = max(first, 0)
+  let stop = min(last, widget.items.len - 1)
+  while i <= stop:
+    if widget.items[i].selectable:
+      return i
+    inc i
+  -1
+
+proc lastSelectable(widget: List, first, last: int): int =
+  ## Last selectable item in `first .. last`, or -1 when there is none.
+  var i = min(last, widget.items.len - 1)
+  let stop = max(first, 0)
+  while i >= stop:
+    if widget.items[i].selectable:
+      return i
+    dec i
+  -1
+
+proc nearestSelectable(widget: List, index: int): int =
+  ## First selectable item at or after `index`, else the last one before it.
+  result = widget.firstSelectable(index, widget.items.high)
+  if result < 0:
+    result = widget.lastSelectable(0, index - 1)
+
 # List widget constructors
 proc newList*(
     items: seq[ListItem] = @[],
@@ -100,13 +126,13 @@ proc newList*(
     callbacks: ListCallbacks = ListCallbacks(),
 ): List =
   ## Create a new List widget using `ListStyle` and `ListCallbacks` aggregates.
-  List(
+  result = List(
     items: items,
     state: Normal,
     keyboardFocused: false,
     selectionMode: selectionMode,
     selectedIndices: @[],
-    highlightedIndex: if items.len > 0: 0 else: -1,
+    highlightedIndex: -1,
     scrollOffset: 0,
     visibleCount: 0,
     normalStyle: style.normal,
@@ -121,6 +147,7 @@ proc newList*(
     onFocus: callbacks.onFocus,
     onBlur: callbacks.onBlur,
   )
+  result.highlightedIndex = result.firstSelectable(0, items.high)
 
 proc newList*(
     items: seq[ListItem],
@@ -213,9 +240,17 @@ proc addItem*(widget: List, text: string) =
   ## Add a simple text item to the list
   widget.addItem(listItem(text))
 
+proc scrollIntoView(widget: List, index: int) =
+  ## Scroll so that `index` is visible, from either side
+  if index < widget.scrollOffset:
+    widget.scrollOffset = index
+  elif widget.visibleCount > 0 and index >= widget.scrollOffset + widget.visibleCount:
+    widget.scrollOffset = index - widget.visibleCount + 1
+
 proc removeItem*(widget: List, index: int) =
   ## Remove an item from the list
   if index >= 0 and index < widget.items.len:
+    let wasHighlighted = index == widget.highlightedIndex
     widget.items.delete(index)
     # Adjust selection and highlight indices
     widget.selectedIndices = widget.selectedIndices.filterIt(it != index).mapIt(
@@ -224,13 +259,14 @@ proc removeItem*(widget: List, index: int) =
         else:
           it
       )
-    if widget.items.len == 0:
-      widget.highlightedIndex = -1
-    else:
-      if index < widget.highlightedIndex:
-        dec widget.highlightedIndex
-      if widget.highlightedIndex >= widget.items.len:
-        widget.highlightedIndex = widget.items.len - 1
+    if wasHighlighted:
+      widget.highlightedIndex = widget.nearestSelectable(index)
+      if widget.highlightedIndex >= 0:
+        widget.scrollIntoView(widget.highlightedIndex)
+    elif index < widget.highlightedIndex:
+      dec widget.highlightedIndex
+    if widget.highlightedIndex >= widget.items.len:
+      widget.highlightedIndex = widget.items.len - 1
     widget.syncKeyboardFocus()
 
 proc clearItems*(widget: List) =
@@ -245,8 +281,10 @@ proc setItems*(widget: List, items: seq[ListItem]) =
   ## Replace all items in the list
   widget.items = items
   widget.selectedIndices = @[]
-  widget.highlightedIndex = if items.len > 0: 0 else: -1
+  widget.highlightedIndex = widget.firstSelectable(0, items.high)
   widget.scrollOffset = 0
+  if widget.highlightedIndex >= 0:
+    widget.scrollIntoView(widget.highlightedIndex)
   widget.syncKeyboardFocus()
 
 proc setItems*(widget: List, items: seq[string]) =
@@ -307,13 +345,6 @@ proc isSelected*(widget: List, index: int): bool =
   index in widget.selectedIndices
 
 # Navigation
-proc scrollIntoView(widget: List, index: int) =
-  ## Scroll so that `index` is visible, from either side
-  if index < widget.scrollOffset:
-    widget.scrollOffset = index
-  elif widget.visibleCount > 0 and index >= widget.scrollOffset + widget.visibleCount:
-    widget.scrollOffset = index - widget.visibleCount + 1
-
 proc highlightNext*(widget: List) =
   ## Move highlight to next selectable item
   if widget.items.len == 0:
@@ -397,26 +428,6 @@ proc normalizeHighlight(widget: List) =
   ## `highlightedIndex` are public, so a caller can leave it out of range.
   if widget.highlightedIndex >= widget.items.len:
     widget.highlightedIndex = widget.items.len - 1
-
-proc firstSelectable(widget: List, first, last: int): int =
-  ## First selectable item in `first .. last`, or -1 when there is none.
-  var i = max(first, 0)
-  let stop = min(last, widget.items.len - 1)
-  while i <= stop:
-    if widget.items[i].selectable:
-      return i
-    inc i
-  -1
-
-proc lastSelectable(widget: List, first, last: int): int =
-  ## Last selectable item in `first .. last`, or -1 when there is none.
-  var i = min(last, widget.items.len - 1)
-  let stop = max(first, 0)
-  while i >= stop:
-    if widget.items[i].selectable:
-      return i
-    dec i
-  -1
 
 proc selectableInPage(widget: List, direction: int): int =
   ## First selectable item from the page edge in `direction`, looking past the
@@ -775,8 +786,10 @@ proc withItems*(widget: List, items: seq[ListItem]): List =
   result = copyWidget(widget)
   result.items = items
   result.selectedIndices = @[]
-  result.highlightedIndex = if items.len > 0: 0 else: -1
+  result.highlightedIndex = result.firstSelectable(0, items.high)
   result.scrollOffset = 0
+  if result.highlightedIndex >= 0:
+    result.scrollIntoView(result.highlightedIndex)
 
 proc withSelectionMode*(widget: List, mode: SelectionMode): List =
   ## Create a copy with different selection mode

@@ -1040,3 +1040,63 @@ suite "List Widget Tests":
     check buf[2, 0].symbol == "b"
     for x in 5 ..< 10:
       check buf[x, 0].symbol == "#"
+
+  test "The highlight starts on the first selectable item":
+    let items = @[newListItem("h", selectable = false), listItem("a")]
+    check newList(items).highlightedIndex == 1
+    check newList(@[newListItem("h", selectable = false)]).highlightedIndex == -1
+
+    var listWidget = list(@["x"])
+    listWidget.setItems(items)
+    check listWidget.highlightedIndex == 1
+    check list(@["x"]).withItems(items).highlightedIndex == 1
+
+  test "Removing the highlighted item moves to the nearest selectable item":
+    var listWidget = newList(
+      @[
+        listItem("0"),
+        listItem("1"),
+        newListItem("2", selectable = false),
+        listItem("3"),
+        newListItem("4", selectable = false),
+      ]
+    )
+    listWidget.highlightedIndex = 1
+    listWidget.removeItem(1)
+    check listWidget.items[listWidget.highlightedIndex].text == "3"
+
+    listWidget.removeItem(2)
+    check listWidget.items[listWidget.highlightedIndex].text == "0"
+
+    listWidget.removeItem(0)
+    check listWidget.highlightedIndex == -1
+
+  test "Removing the highlighted item scrolls to the item that takes it":
+    var items = (0 ..< 30).mapIt(listItem($it))
+    for i in 2 .. 20:
+      items[i].selectable = false
+    var listWidget = newList(items)
+    listWidget.visibleCount = 5
+    listWidget.highlightedIndex = 1
+    listWidget.removeItem(1)
+    check:
+      listWidget.highlightedIndex == 20
+      listWidget.scrollOffset == 16
+
+  test "setItems and withItems scroll to a first selectable item below the page":
+    var items = (0 ..< 20).mapIt(listItem($it))
+    for i in 0 ..< 10:
+      items[i].selectable = false
+    var listWidget = list(@["x"])
+    listWidget.visibleCount = 5
+    listWidget.setItems(items)
+    check:
+      listWidget.highlightedIndex == 10
+      listWidget.scrollOffset == 6
+
+    let copied = list(@["x"])
+    copied.visibleCount = 5
+    let replaced = copied.withItems(items)
+    check:
+      replaced.highlightedIndex == 10
+      replaced.scrollOffset == 6
