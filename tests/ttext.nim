@@ -121,6 +121,27 @@ suite "Text Widget Tests":
       check splitIntoLines(" あい", 2, WordWrap) == @["あ", "い"]
       check splitIntoLines("        ", 4, WordWrap) == @[""]
 
+    test "WordWrap drops the spaces at the end of a wrapped row":
+      check splitIntoLines("a    b", 3, WordWrap) == @["a", "b"]
+      check splitIntoLines("ab  cd", 3, WordWrap) == @["ab", "cd"]
+      check splitIntoLines("hello   world", 7, WordWrap) == @["hello", "world"]
+      check splitIntoLines("  ab   cd", 5, WordWrap) == @["  ab", "cd"]
+      check splitIntoLines("ab cd  ", 4, WordWrap) == @["ab", "cd"]
+      check splitIntoLines("ab cd   ", 4, WordWrap) == @["ab", "cd"]
+
+      let widget = newText("ab  cd", alignment = Right, wrap = WordWrap)
+      var buf = newBuffer(3, 2)
+      widget.render(rect(0, 0, 3, 2), buf)
+      check buf[0, 0].symbol == " "
+      check buf[1, 0].symbol == "a"
+      check buf[2, 0].symbol == "b"
+
+      let last = newText("ab cd  ", alignment = Right, wrap = WordWrap)
+      var lastBuf = newBuffer(4, 2)
+      last.render(rect(0, 0, 4, 2), lastBuf)
+      check lastBuf[2, 1].symbol == "c"
+      check lastBuf[3, 1].symbol == "d"
+
     test "wrapByWidth keeps a ZWJ emoji cluster whole and measures it by cluster":
       # Regression: the family "👨‍👩‍👧" is one 2-column grapheme cluster. The old
       # per-code-point width summed it to 6 and split at rune boundaries, so it

@@ -114,7 +114,7 @@ proc splitIntoLines(text: string, maxWidth: int, wrap: Wrap): seq[string] =
           else:
             # The word does not fit on the current line; flush it first.
             if not rowStart:
-              result.add(currentLine)
+              result.add(currentLine.strip(leading = false, chars = {' '}))
             # The indentation, kept when the word is split anyway.
             let indent = if rowStart: currentLine else: ""
             currentLine = ""
@@ -133,6 +133,7 @@ proc splitIntoLines(text: string, maxWidth: int, wrap: Wrap): seq[string] =
                 currentLine = chunks[^1]
           rowStart = currentLine.len == 0
 
+        currentLine = currentLine.strip(leading = false, chars = {' '})
         # A line that produced no rows still takes one, as in NoWrap.
         if currentLine.len > 0 or result.len == firstLine:
           result.add(currentLine)
