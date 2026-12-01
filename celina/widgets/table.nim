@@ -561,7 +561,9 @@ proc pageUp*(widget: Table) =
   widget.scrollUp(scrollAmount)
 
   let start = max(0, min(previous, widget.rows.len - 1) - scrollAmount)
-  let target = widget.lastSelectable(0, start)
+  var target = widget.lastSelectable(0, start)
+  if target < 0:
+    target = widget.firstSelectable(start, previous - 1)
   widget.settlePageHighlight(target, previous, -1, previousVisible)
 
 proc pageDown*(widget: Table) =
@@ -582,7 +584,9 @@ proc pageDown*(widget: Table) =
 
   let start =
     min(widget.rows.len - 1, max(0, min(previous, widget.rows.len - 1) + scrollAmount))
-  let target = widget.firstSelectable(start, widget.rows.len - 1)
+  var target = widget.firstSelectable(start, widget.rows.len - 1)
+  if target < 0:
+    target = widget.lastSelectable(previous + 1, start)
   widget.settlePageHighlight(target, previous, 1, previousVisible)
 
 proc fullPageUp*(widget: Table) =
