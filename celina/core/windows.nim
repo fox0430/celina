@@ -581,24 +581,45 @@ proc addWindow*(wm: WindowManager, window: Window, autoFocus: bool = true): Wind
   ## always focused regardless of `autoFocus` (a modal that is not focused
   ## would silently grab events). For other windows, `autoFocus = true`
   ## (default) takes focus; pass `false` to add without disturbing the
-  ## current focus. Either way the new window is stacked above all others.
+  ## current focus. The new window is stacked above all others.
+  ##
+  ## Exception: while a modal on `modalStack` is visible, a non-modal window
+  ## is stacked just below the lowest visible modal and never takes focus
+  ## (the modal keeps receiving events).
   ##
   ## Modal windows are pushed onto `modalStack` so nested modals stack
   ## correctly; the top of the stack receives events until removed.
   window.id = WindowId(wm.nextWindowId)
   inc wm.nextWindowId
 
-  # Above every window, including ones raised by focusWindow
-  window.zIndex =
-    if wm.windows.len > 0:
-      wm.windows.mapIt(it.zIndex).max + 1
-    else:
-      0
+  var lowestModalZ = none(int)
+  if not window.modal:
+    for id in wm.modalStack:
+      let modal = wm.getWindow(id)
+      if modal.isSome() and modal.get().visible:
+        let z = modal.get().zIndex
+        if lowestModalZ.isNone() or z < lowestModalZ.get():
+          lowestModalZ = some(z)
+
+  if lowestModalZ.isSome():
+    # Make room below the modals
+    let z = lowestModalZ.get()
+    for w in wm.windows:
+      if w.zIndex >= z:
+        inc w.zIndex
+    window.zIndex = z
+  else:
+    # Above every window, including ones raised by focusWindow
+    window.zIndex =
+      if wm.windows.len > 0:
+        wm.windows.mapIt(it.zIndex).max + 1
+      else:
+        0
 
   window.managerRef = wm
   wm.windows.add(window)
 
-  if wm.windows.len == 1 or autoFocus or window.modal:
+  if window.modal or wm.windows.len == 1 or (autoFocus and lowestModalZ.isNone()):
     wm.focusedWindow = some(window.id)
 
   # Push onto modal stack if the window is modal
