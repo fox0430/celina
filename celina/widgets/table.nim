@@ -149,6 +149,32 @@ proc tableRow*(cells: seq[string], style: Style): TableRow =
   ## Create styled row
   newTableRow(cells, some(style))
 
+proc firstSelectable(widget: Table, first, last: int): int =
+  ## First selectable row in `first .. last`, or -1 when there is none.
+  var i = max(first, 0)
+  let stop = min(last, widget.rows.len - 1)
+  while i <= stop:
+    if widget.rows[i].selectable:
+      return i
+    inc i
+  -1
+
+proc lastSelectable(widget: Table, first, last: int): int =
+  ## Last selectable row in `first .. last`, or -1 when there is none.
+  var i = min(last, widget.rows.len - 1)
+  let stop = max(first, 0)
+  while i >= stop:
+    if widget.rows[i].selectable:
+      return i
+    dec i
+  -1
+
+proc nearestSelectable(widget: Table, index: int): int =
+  ## First selectable row at or after `index`, else the last one before it.
+  result = widget.firstSelectable(index, widget.rows.high)
+  if result < 0:
+    result = widget.lastSelectable(0, index - 1)
+
 # Table widget constructors
 proc newTable*(
     columns: seq[Column] = @[],
@@ -162,13 +188,13 @@ proc newTable*(
     callbacks: TableCallbacks = TableCallbacks(),
 ): Table =
   ## Create a new Table widget using `TableStyle` and `TableCallbacks` aggregates.
-  Table(
+  result = Table(
     columns: columns,
     rows: rows,
     keyboardFocused: false,
     selectionMode: selectionMode,
     selectedIndices: @[],
-    highlightedIndex: if rows.len > 0: 0 else: -1,
+    highlightedIndex: -1,
     scrollOffset: 0,
     visibleRowCount: 0,
     showHeader: showHeader,
@@ -186,6 +212,7 @@ proc newTable*(
     onFocus: callbacks.onFocus,
     onBlur: callbacks.onBlur,
   )
+  result.highlightedIndex = result.firstSelectable(0, rows.high)
 
 proc newTable*(
     columns: seq[Column],
@@ -284,9 +311,18 @@ proc addRow*(widget: Table, cells: seq[string]) =
   ## Add a simple row to the table
   widget.addRow(tableRow(cells))
 
+proc scrollIntoView(widget: Table, index: int) =
+  ## Scroll so that `index` is visible, from either side
+  if index < widget.scrollOffset:
+    widget.scrollOffset = index
+  elif widget.visibleRowCount > 0 and
+      index >= widget.scrollOffset + widget.visibleRowCount:
+    widget.scrollOffset = index - widget.visibleRowCount + 1
+
 proc removeRow*(widget: Table, index: int) =
   ## Remove a row from the table
   if index >= 0 and index < widget.rows.len:
+    let wasHighlighted = index == widget.highlightedIndex
     widget.rows.delete(index)
     # Adjust selection and highlight indices
     widget.selectedIndices = widget.selectedIndices.filterIt(it != index).mapIt(
@@ -295,13 +331,14 @@ proc removeRow*(widget: Table, index: int) =
         else:
           it
       )
-    if widget.rows.len == 0:
-      widget.highlightedIndex = -1
-    else:
-      if index < widget.highlightedIndex:
-        dec widget.highlightedIndex
-      if widget.highlightedIndex >= widget.rows.len:
-        widget.highlightedIndex = widget.rows.len - 1
+    if wasHighlighted:
+      widget.highlightedIndex = widget.nearestSelectable(index)
+      if widget.highlightedIndex >= 0:
+        widget.scrollIntoView(widget.highlightedIndex)
+    elif index < widget.highlightedIndex:
+      dec widget.highlightedIndex
+    if widget.highlightedIndex >= widget.rows.len:
+      widget.highlightedIndex = widget.rows.len - 1
     widget.syncKeyboardFocus()
 
 proc clearRows*(widget: Table) =
@@ -374,14 +411,6 @@ proc isSelected*(widget: Table, index: int): bool =
   index in widget.selectedIndices
 
 # Navigation
-proc scrollIntoView(widget: Table, index: int) =
-  ## Scroll so that `index` is visible, from either side
-  if index < widget.scrollOffset:
-    widget.scrollOffset = index
-  elif widget.visibleRowCount > 0 and
-      index >= widget.scrollOffset + widget.visibleRowCount:
-    widget.scrollOffset = index - widget.visibleRowCount + 1
-
 proc highlightNext*(widget: Table) =
   ## Move highlight to next selectable row
   if widget.rows.len == 0:
@@ -466,26 +495,6 @@ proc normalizeHighlight(widget: Table) =
   ## the index out of range.
   if widget.highlightedIndex >= widget.rows.len:
     widget.highlightedIndex = widget.rows.len - 1
-
-proc firstSelectable(widget: Table, first, last: int): int =
-  ## First selectable row in `first .. last`, or -1 when there is none.
-  var i = max(first, 0)
-  let stop = min(last, widget.rows.len - 1)
-  while i <= stop:
-    if widget.rows[i].selectable:
-      return i
-    inc i
-  -1
-
-proc lastSelectable(widget: Table, first, last: int): int =
-  ## Last selectable row in `first .. last`, or -1 when there is none.
-  var i = min(last, widget.rows.len - 1)
-  let stop = max(first, 0)
-  while i >= stop:
-    if widget.rows[i].selectable:
-      return i
-    dec i
-  -1
 
 proc selectableInPage(widget: Table, direction: int): int =
   ## First selectable row from the page edge in `direction`, looking past the

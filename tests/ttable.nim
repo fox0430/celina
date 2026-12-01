@@ -1207,6 +1207,46 @@ suite "Table Widget Tests":
     for x in 5 ..< 10:
       check buf[x, 0].symbol == "#"
 
+  test "The highlight starts on the first selectable row":
+    var rows = (0 ..< 3).mapIt(tableRow(@[$it]))
+    rows[0].selectable = false
+    check newTable(@[column("A")], rows).highlightedIndex == 1
+
+    rows[1].selectable = false
+    rows[2].selectable = false
+    check newTable(@[column("A")], rows).highlightedIndex == -1
+
+  test "Removing the highlighted row moves to the nearest selectable row":
+    var rows = (0 ..< 5).mapIt(tableRow(@[$it]))
+    rows[2].selectable = false
+    rows[4].selectable = false
+    var t = newTable(@[column("A")], rows)
+    t.highlightedIndex = 1
+    t.removeRow(1)
+    check t.highlightedIndex == 2
+    check t.rows[t.highlightedIndex].cells == @["3"]
+
+    t.removeRow(2)
+    check t.highlightedIndex == 0
+    check t.rows[t.highlightedIndex].cells == @["0"]
+
+    t.removeRow(0)
+    check t.highlightedIndex == -1
+
+  test "Removing the highlighted row scrolls to the row that takes it":
+    var rows = (0 ..< 30).mapIt(tableRow(@[$it]))
+    for i in 2 .. 20:
+      rows[i].selectable = false
+    var t = newTable(@[column("A")], rows)
+    var buf = newBuffer(10, 8)
+    t.render(buf.area, buf)
+    require t.visibleRowCount == 4
+    t.highlightedIndex = 1
+    t.removeRow(1)
+    check:
+      t.highlightedIndex == 20
+      t.scrollOffset == 17
+
 suite "Table Scrollbar Tests":
   test "Scrollbar visibility conditions":
     # Test when scrollbar should and shouldn't appear
