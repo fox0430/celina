@@ -295,6 +295,24 @@ suite "WindowManager Tests":
     check window1.zIndex > window2.zIndex
     check window1.zIndex > window3.zIndex
 
+  test "A new window is stacked above windows raised by focus":
+    let wm = newWindowManager()
+    let a = newWindow(rect(0, 0, 10, 5), "A")
+    let b = newWindow(rect(5, 0, 10, 5), "B")
+    let c = newWindow(rect(2, 0, 10, 5), "C")
+
+    let idA = wm.addWindow(a)
+    let idB = wm.addWindow(b)
+    check wm.focusWindow(idA)
+    check wm.focusWindow(idB)
+    check wm.focusWindow(idA)
+    discard wm.addWindow(c)
+
+    check c.zIndex > a.zIndex
+    check c.zIndex > b.zIndex
+    check wm.getVisibleWindows()[^1] == c
+    check wm.findWindowAt(pos(6, 2)).get() == c
+
   test "focusWindow with invalid ID returns false":
     let wm = newWindowManager()
     let window = newWindow(rect(10, 10, 30, 15), "Test")

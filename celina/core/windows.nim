@@ -559,15 +559,19 @@ proc addWindow*(wm: WindowManager, window: Window, autoFocus: bool = true): Wind
   ## always focused regardless of `autoFocus` (a modal that is not focused
   ## would silently grab events). For other windows, `autoFocus = true`
   ## (default) takes focus; pass `false` to add without disturbing the
-  ## current focus.
+  ## current focus. Either way the new window is stacked above all others.
   ##
   ## Modal windows are pushed onto `modalStack` so nested modals stack
   ## correctly; the top of the stack receives events until removed.
   window.id = WindowId(wm.nextWindowId)
   inc wm.nextWindowId
 
-  # Set Z-index based on current window count (before adding)
-  window.zIndex = wm.windows.len
+  # Above every window, including ones raised by focusWindow
+  window.zIndex =
+    if wm.windows.len > 0:
+      wm.windows.mapIt(it.zIndex).max + 1
+    else:
+      0
 
   window.managerRef = wm
   wm.windows.add(window)
