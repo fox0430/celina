@@ -28,6 +28,8 @@ type
   Tabs* = ref object of Widget
     ## Tab widget that displays multiple tabs with switchable content
     tabs*: seq[Tab]
+      ## Prefer `addTab`/`removeTab`: inserting or replacing tabs directly
+      ## shifts the bar until the next render.
     activeIndex*: int
     position*: TabPosition
     tabStyle*: TabStyle
@@ -38,6 +40,11 @@ type
       ## caller's focus cycling when the widget is not focused.
     onFocus*: proc() ## Called when the tabs widget gains keyboard focus
     onBlur*: proc() ## Called when the tabs widget loses keyboard focus
+    scrollStart: int ## First tab drawn on the bar by the last render
+    barDrawn: bool ## Whether `scrollStart` comes from a render
+    barWidth: int ## Width of the bar drawn by the last render
+    drawnWidths: seq[int] ## Tab widths drawn by the last render
+    drawnDivider: int ## Divider width drawn by the last render
 
 # Default tab styles
 proc defaultTabStyle*(): TabStyle =
@@ -96,6 +103,10 @@ proc removeTab*(widget: Tabs, index: int) =
   ## Remove a tab at the given index
   if index >= 0 and index < widget.tabs.len:
     widget.tabs.delete(index)
+    if index < widget.scrollStart:
+      widget.scrollStart -= 1
+    else:
+      widget.barDrawn = false
     # Adjust active index if necessary
     if widget.tabs.len == 0:
       widget.activeIndex = 0
@@ -179,29 +190,43 @@ proc calculateTabWidths(
 
   widths
 
+proc tabsFrom(titles: seq[string], start, availableWidth, dividerWidth: int): seq[int] =
+  ## Widths of the tabs from `start` on. The first one never exceeds the bar.
+  result = calculateTabWidths(titles[start .. ^1], availableWidth, dividerWidth)
+  if result.len > 0:
+    result[0] = min(result[0], availableWidth)
+
 proc calculateVisibleTabs(
-    titles: seq[string], activeIndex: int, availableWidth, dividerWidth: int
+    titles: seq[string], activeIndex, prevStart, availableWidth, dividerWidth: int
 ): tuple[start: int, widths: seq[int]] =
-  ## Lay out the tab bar around the active tab. Drops leading tabs until the
-  ## active tab's cells lie inside `availableWidth`, so it is never scrolled
-  ## out of the bar. Its title may still be truncated.
+  ## Lay out the tab bar from `prevStart`, scrolling only as far as needed to
+  ## keep the active tab's cells inside `availableWidth`. Its title may still
+  ## be truncated. Selecting a tab cut at the right edge scrolls it in.
   if titles.len == 0 or availableWidth <= 0:
     return (0, @[])
 
   let active = clamp(activeIndex, 0, titles.len - 1)
-  for start in 0 .. active:
-    let widths = calculateTabWidths(titles[start .. ^1], availableWidth, dividerWidth)
+  var first = clamp(prevStart, 0, active)
+
+  # Show the leading tabs again once everything from them fits.
+  for start in 0 ..< first:
+    let widths = tabsFrom(titles, start, availableWidth, dividerWidth)
+    var total = -dividerWidth
+    for w in widths:
+      total += w + dividerWidth
+    if total <= availableWidth:
+      first = start
+      break
+
+  for start in first ..< active:
+    let widths = tabsFrom(titles, start, availableWidth, dividerWidth)
     var x = 0
     for i in start ..< active:
       x += widths[i - start] + dividerWidth
     if x + widths[active - start] <= availableWidth:
       return (start, widths)
 
-  # The bar is narrower than the active tab's minimum width: start at it and
-  # shrink it to the bar so the renderer drops the padding.
-  var widths = calculateTabWidths(titles[active .. ^1], availableWidth, dividerWidth)
-  widths[0] = min(widths[0], availableWidth)
-  (active, widths)
+  (active, tabsFrom(titles, active, availableWidth, dividerWidth))
 
 proc truncateTitle(title: string, width: int): string =
   ## Truncate a title to fit within the given width
@@ -227,8 +252,9 @@ proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
 
   let titles = widget.tabs.mapIt(it.title)
   let dividerWidth = widget.tabStyle.dividerChar.displayWidth
-  let (start, widths) =
-    calculateVisibleTabs(titles, widget.activeIndex, area.width, dividerWidth)
+  let (start, widths) = calculateVisibleTabs(
+    titles, widget.activeIndex, widget.scrollStart, area.width, dividerWidth
+  )
 
   # Safety check for widths array
   if widths.len != titles.len - start:
@@ -244,6 +270,12 @@ proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
   # Bounds check for y coordinate
   if y < 0 or y >= buf.area.height:
     return 0
+
+  widget.scrollStart = start
+  widget.barWidth = area.width
+  widget.drawnWidths = widths
+  widget.drawnDivider = dividerWidth
+  widget.barDrawn = true
 
   for offset, width in widths:
     if x >= area.x + area.width:
@@ -488,24 +520,33 @@ proc tabBarRect*(widget: Tabs, area: Rect): Rect =
 proc tabIndexAt*(widget: Tabs, area: Rect, x, y: int): int =
   ## Hit-test the tab bar: return the tab index at `(x, y)`, or `-1` if
   ## the point is outside the bar, on a divider, on a tab scrolled out of the
-  ## bar, or beyond the last tab. Mirrors the layout produced by `renderTabBar`.
+  ## bar, or beyond the last tab. Uses the tabs drawn by the last render, so a
+  ## click lands on what is on screen even if `activeIndex` changed since.
   let bar = widget.tabBarRect(area)
   if bar.width <= 0 or bar.height <= 0 or not bar.contains(x, y):
     return -1
-  let titles = widget.tabs.mapIt(it.title)
-  let dividerWidth = widget.tabStyle.dividerChar.displayWidth
-  let (start, widths) =
-    calculateVisibleTabs(titles, widget.activeIndex, area.width, dividerWidth)
-  if widths.len != widget.tabs.len - start:
-    return -1
+  var start, dividerWidth: int
+  var widths: seq[int]
+  if widget.barDrawn and widget.barWidth == area.width:
+    (start, widths, dividerWidth) =
+      (widget.scrollStart, widget.drawnWidths, widget.drawnDivider)
+  else:
+    dividerWidth = widget.tabStyle.dividerChar.displayWidth
+    (start, widths) = calculateVisibleTabs(
+      widget.tabs.mapIt(it.title),
+      widget.activeIndex,
+      widget.scrollStart,
+      area.width,
+      dividerWidth,
+    )
   var cur = area.x
   for offset, w in widths:
     let i = start + offset
     if x >= cur and x < cur + w:
-      return i
+      return (if i < widget.tabs.len: i else: -1)
     cur += w
     # Divider cells between tabs are not part of any tab.
-    if i < widget.tabs.len - 1:
+    if offset < widths.len - 1:
       if x >= cur and x < cur + dividerWidth:
         return -1
       cur += dividerWidth
@@ -560,16 +601,19 @@ proc withStyle*(widget: Tabs, tabStyle: TabStyle): Tabs =
   ## Create a copy with different styling
   result = copyWidget(widget)
   result.tabStyle = tabStyle
+  result.barDrawn = false
 
 proc withPosition*(widget: Tabs, position: TabPosition): Tabs =
   ## Create a copy with different tab position
   result = copyWidget(widget)
   result.position = position
+  result.barDrawn = false
 
 proc withBorder*(widget: Tabs, showBorder: bool): Tabs =
   ## Create a copy with border enabled/disabled
   result = copyWidget(widget)
   result.showBorder = showBorder
+  result.barDrawn = false
 
 # Convenience constructors
 proc simpleTabs*(titles: seq[string], contents: seq[Widget]): Tabs =

@@ -765,6 +765,179 @@ suite "Tabs Widget":
     check bottom.tabIndexAt(bottomArea, 3, 2) == 3
     check bottom.tabIndexAt(bottomArea, 11, 2) == 4
 
+  test "The bar keeps its scroll position while the active tab is on it":
+    let widget = newTabs(
+      @[
+        tab("Alpha", newText("")),
+        tab("Beta", newText("")),
+        tab("Gamma", newText("")),
+        tab("Delta", newText("")),
+        tab("Eps", newText("")),
+      ],
+      activeIndex = 4,
+    )
+    let area = rect(0, 0, 12, 1)
+
+    proc draw(widget: Tabs, width = 12): string =
+      var buf = newBuffer(width, 1)
+      widget.render(rect(0, 0, width, 1), buf)
+      for x in 0 ..< width:
+        result.add buf[x, 0].symbol
+
+    check widget.draw() == " G… │ D │ E "
+
+    # Clicking a visible tab does not move the bar.
+    discard widget.handleEvent(
+      Event(kind: Mouse, mouse: MouseEvent(kind: Press, button: Left, x: 0, y: 0)), area
+    )
+    check widget.activeIndex == 2
+    check widget.draw() == " G… │ D │ E "
+    check widget.tabIndexAt(area, 0, 0) == 2
+
+    # Hit testing uses the drawn bar until the next render.
+    widget.activeIndex = 0
+    check widget.tabIndexAt(area, 6, 0) == 3
+    check widget.draw() == " A │ B │ G │"
+    check widget.tabIndexAt(area, 6, 0) == 1
+
+    # Leading tabs come back once the whole bar fits.
+    widget.activeIndex = 4
+    check widget.draw() == " G… │ D │ E "
+    check widget.draw(40).startsWith(" Alpha │ Beta │")
+
+  test "The bar follows width changes and removed tabs":
+    proc fiveTabs(): Tabs =
+      newTabs(
+        @[
+          tab("Alpha", newText("")),
+          tab("Beta", newText("")),
+          tab("Gamma", newText("")),
+          tab("Delta", newText("")),
+          tab("Eps", newText("")),
+        ],
+        activeIndex = 4,
+      )
+
+    proc draw(widget: Tabs, width = 12): string =
+      var buf = newBuffer(width, 1)
+      widget.render(rect(0, 0, width, 1), buf)
+      for x in 0 ..< width:
+        result.add buf[x, 0].symbol
+
+    # Widening shows the leading tabs again even when titles stay shrunk.
+    let wide = fiveTabs()
+    check wide.draw() == " G… │ D │ E "
+    check wide.draw(20) == fiveTabs().draw(20)
+    check wide.draw(20) == " A… │ B │ G │ D │ E "
+
+    # Removing a tab before the bar keeps the drawn tabs in place.
+    let removed = fiveTabs()
+    check removed.draw() == " G… │ D │ E "
+    removed.removeTab(0)
+    check removed.tabIndexAt(rect(0, 0, 12, 1), 0, 0) == 1
+    check removed.draw() == " G… │ D │ E "
+
+  test "Clicking a tab cut at the right edge scrolls it in":
+    var tabList: seq[Tab]
+    for c in "ABCDEFGH":
+      tabList.add tab($c, newText(""))
+    let widget = newTabs(tabList)
+    let area = rect(0, 0, 21, 1)
+
+    proc draw(widget: Tabs): string =
+      var buf = newBuffer(21, 1)
+      widget.render(area, buf)
+      for x in 0 ..< 21:
+        result.add buf[x, 0].symbol
+
+    check widget.draw() == " A │ B │ C │ D │ E │ "
+    discard widget.handleEvent(
+      Event(kind: Mouse, mouse: MouseEvent(kind: Press, button: Left, x: 20, y: 0)),
+      area,
+    )
+    check widget.activeIndex == 5
+    check widget.draw() == " B │ C │ D │ E │ F │ "
+
+  test "Hit testing after a resize ignores the old bar":
+    let widget = newTabs(
+      @[
+        tab("Alpha", newText("")),
+        tab("Beta", newText("")),
+        tab("Gamma", newText("")),
+        tab("Delta", newText("")),
+        tab("Eps", newText("")),
+      ],
+      activeIndex = 4,
+    )
+    var buf = newBuffer(12, 1)
+    widget.render(rect(0, 0, 12, 1), buf)
+    check widget.tabIndexAt(rect(0, 0, 12, 1), 0, 0) == 2
+    check widget.tabIndexAt(rect(0, 0, 40, 1), 0, 0) == 0
+
+  test "A bar outside the buffer is not used for hit testing":
+    let widget = newTabs(
+        @[
+          tab("Alpha", newText("")),
+          tab("Beta", newText("")),
+          tab("Gamma", newText("")),
+          tab("Delta", newText("")),
+          tab("Eps", newText("")),
+        ],
+        activeIndex = 4,
+      )
+      .withPosition(Bottom)
+    var buf = newBuffer(12, 1)
+    widget.render(rect(0, 0, 12, 3), buf)
+    widget.activeIndex = 0
+    check widget.tabIndexAt(rect(0, 0, 12, 3), 1, 2) == 0
+
+  test "Hit testing uses the drawn widths until the next render":
+    let widget = newTabs(
+      @[
+        tab("Alpha", newText("")),
+        tab("Beta", newText("")),
+        tab("Gamma", newText("")),
+        tab("Delta", newText("")),
+        tab("Eps", newText("")),
+      ],
+      activeIndex = 4,
+    )
+    let area = rect(0, 0, 12, 1)
+    var buf = newBuffer(12, 1)
+    widget.render(area, buf)
+    widget.addTab("Zeta", newText(""))
+    widget.tabs[2].title = "G"
+    check widget.tabIndexAt(area, 3, 0) == 2
+    check widget.tabIndexAt(area, 4, 0) == -1
+    check widget.tabIndexAt(area, 8, 0) == -1
+    check widget.tabIndexAt(area, 9, 0) == 4
+
+  test "Builder copies do not reuse the drawn bar":
+    let widget = newTabs(
+      @[
+        tab("Alpha", newText("")),
+        tab("Beta", newText("")),
+        tab("Gamma", newText("")),
+        tab("Delta", newText("")),
+        tab("Eps", newText("")),
+      ],
+      activeIndex = 4,
+    )
+    let area = rect(0, 0, 12, 1)
+    var buf = newBuffer(12, 1)
+    widget.render(area, buf)
+    var style = defaultTabStyle()
+    style.dividerChar = "||"
+    let copy = widget.withStyle(style)
+
+    proc hits(t: Tabs): seq[int] =
+      for x in 0 ..< 12:
+        result.add t.tabIndexAt(area, x, 0)
+
+    let before = copy.hits()
+    copy.render(area, buf)
+    check before == copy.hits()
+
   test "Active tab is drawn at every width":
     proc fiveTabs(activeIndex: int): Tabs =
       newTabs(
