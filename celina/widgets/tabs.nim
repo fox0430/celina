@@ -179,6 +179,30 @@ proc calculateTabWidths(
 
   widths
 
+proc calculateVisibleTabs(
+    titles: seq[string], activeIndex: int, availableWidth, dividerWidth: int
+): tuple[start: int, widths: seq[int]] =
+  ## Lay out the tab bar around the active tab. Drops leading tabs until the
+  ## active tab's cells lie inside `availableWidth`, so it is never scrolled
+  ## out of the bar. Its title may still be truncated.
+  if titles.len == 0 or availableWidth <= 0:
+    return (0, @[])
+
+  let active = clamp(activeIndex, 0, titles.len - 1)
+  for start in 0 .. active:
+    let widths = calculateTabWidths(titles[start .. ^1], availableWidth, dividerWidth)
+    var x = 0
+    for i in start ..< active:
+      x += widths[i - start] + dividerWidth
+    if x + widths[active - start] <= availableWidth:
+      return (start, widths)
+
+  # The bar is narrower than the active tab's minimum width: start at it and
+  # shrink it to the bar so the renderer drops the padding.
+  var widths = calculateTabWidths(titles[active .. ^1], availableWidth, dividerWidth)
+  widths[0] = min(widths[0], availableWidth)
+  (active, widths)
+
 proc truncateTitle(title: string, width: int): string =
   ## Truncate a title to fit within the given width
   if title.displayWidth <= width:
@@ -203,10 +227,11 @@ proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
 
   let titles = widget.tabs.mapIt(it.title)
   let dividerWidth = widget.tabStyle.dividerChar.displayWidth
-  let widths = calculateTabWidths(titles, area.width, dividerWidth)
+  let (start, widths) =
+    calculateVisibleTabs(titles, widget.activeIndex, area.width, dividerWidth)
 
   # Safety check for widths array
-  if widths.len != titles.len:
+  if widths.len != titles.len - start:
     return 0
 
   var x = area.x
@@ -220,26 +245,24 @@ proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
   if y < 0 or y >= buf.area.height:
     return 0
 
-  for i, tab in widget.tabs:
-    if x >= area.x + area.width or i >= widths.len:
-      break # No more space or invalid index
+  for offset, width in widths:
+    if x >= area.x + area.width:
+      break # No more space
 
-    let width = max(1, widths[i]) # Ensure positive width
-    let availablePadding = max(0, width - 2) # Available space for title after padding
+    let i = start + offset
+    let tab = widget.tabs[i]
+    let tabWidth = max(1, width) # Ensure positive width
+    let availablePadding = max(0, tabWidth - 2) # Available space for title after padding
     let truncated = truncateTitle(tab.title, availablePadding)
     let rawPadded =
-      if width >= 3:
-        " " & truncated & " ".repeat(max(0, width - truncated.displayWidth - 2)) & " "
-      elif width == 2:
-        " " & (if truncated.len > 0: truncated.truncateToWidth(1)
-        else: " ")
+      if tabWidth >= 3:
+        " " & truncated & " ".repeat(max(0, tabWidth - truncated.displayWidth - 2)) & " "
       else:
-        if truncated.len > 0:
-          truncated.truncateToWidth(1)
-        else:
-          " "
+        # Too narrow for padding: keep the leading cells of the title so the
+        # tab (and in particular the active one) is still identifiable.
+        truncateTitle(tab.title, tabWidth)
     # Fill any remaining width when a wide character was dropped during truncation
-    let padded = rawPadded & " ".repeat(max(0, width - rawPadded.displayWidth))
+    let padded = rawPadded & " ".repeat(max(0, tabWidth - rawPadded.displayWidth))
 
     let style =
       if i == widget.activeIndex:
@@ -255,12 +278,12 @@ proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
         widget.tabStyle.inactiveStyle
 
     # The last tab that starts inside the area is cut at its right edge.
-    let finalString = padded.truncateToWidth(min(width, area.x + area.width - x))
+    let finalString = padded.truncateToWidth(min(tabWidth, area.x + area.width - x))
     if x >= 0 and y >= 0 and x < buf.area.width and y < buf.area.height and
         finalString.len > 0:
       buf.setString(x, y, finalString, style, tabWidth = 0)
 
-    x += width
+    x += tabWidth
 
     if i < widget.tabs.len - 1 and dividerWidth > 0:
       let divider =
@@ -464,18 +487,20 @@ proc tabBarRect*(widget: Tabs, area: Rect): Rect =
 
 proc tabIndexAt*(widget: Tabs, area: Rect, x, y: int): int =
   ## Hit-test the tab bar: return the tab index at `(x, y)`, or `-1` if
-  ## the point is outside the bar, on a divider, or beyond the last tab.
-  ## Mirrors the layout produced by `renderTabBar`.
+  ## the point is outside the bar, on a divider, on a tab scrolled out of the
+  ## bar, or beyond the last tab. Mirrors the layout produced by `renderTabBar`.
   let bar = widget.tabBarRect(area)
   if bar.width <= 0 or bar.height <= 0 or not bar.contains(x, y):
     return -1
   let titles = widget.tabs.mapIt(it.title)
   let dividerWidth = widget.tabStyle.dividerChar.displayWidth
-  let widths = calculateTabWidths(titles, area.width, dividerWidth)
-  if widths.len != widget.tabs.len:
+  let (start, widths) =
+    calculateVisibleTabs(titles, widget.activeIndex, area.width, dividerWidth)
+  if widths.len != widget.tabs.len - start:
     return -1
   var cur = area.x
-  for i, w in widths:
+  for offset, w in widths:
+    let i = start + offset
     if x >= cur and x < cur + w:
       return i
     cur += w
