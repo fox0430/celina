@@ -1510,6 +1510,150 @@ suite "WindowManager Event System Tests":
     check not w2Called
     check w3Called
 
+  test "dispatchResize tolerates a handler that removes a window":
+    let wm = newWindowManager()
+    let w1 = newWindow(rect(0, 0, 10, 10), "W1")
+    let w2 = newWindow(rect(0, 0, 10, 10), "W2")
+    let w3 = newWindow(rect(0, 0, 10, 10), "W3")
+
+    var calls: seq[string]
+
+    w1.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        calls.add "W1"
+        discard wm.removeWindow(w2.id)
+        true
+    )
+    w2.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        calls.add "W2"
+        true
+    )
+    w3.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        calls.add "W3"
+        true
+    )
+
+    discard wm.addWindow(w1)
+    discard wm.addWindow(w2)
+    discard wm.addWindow(w3)
+
+    wm.dispatchResize(size(100, 50))
+
+    # W2 was removed before its turn.
+    check calls == @["W1", "W3"]
+    check wm.getWindow(w2.id).isNone()
+    check wm.windows.len == 2
+
+  test "dispatchResize tolerates a handler that adds many windows":
+    let wm = newWindowManager()
+    let w1 = newWindow(rect(0, 0, 10, 10), "W1")
+    let w2 = newWindow(rect(0, 0, 10, 10), "W2")
+    let w3 = newWindow(rect(0, 0, 10, 10), "W3")
+
+    var calls: seq[string]
+
+    w1.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        calls.add "W1"
+        for i in 0 ..< 100:
+          discard wm.addWindow(newWindow(rect(0, 0, 5, 5), "Extra"))
+        true
+    )
+    w2.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        calls.add "W2"
+        true
+    )
+    w3.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        calls.add "W3"
+        true
+    )
+
+    discard wm.addWindow(w1)
+    discard wm.addWindow(w2)
+    discard wm.addWindow(w3)
+
+    wm.dispatchResize(size(100, 50))
+
+    check calls == @["W1", "W2", "W3"]
+    check wm.windows.len == 103
+
+  test "dispatchResize skips a window added during the broadcast":
+    let wm = newWindowManager()
+    let w1 = newWindow(rect(0, 0, 10, 10), "W1")
+    let w2 = newWindow(rect(0, 0, 10, 10), "W2")
+
+    var calls: seq[string]
+    var added: Window
+
+    w1.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        calls.add "W1"
+        if added.isNil:
+          added = newWindow(rect(30, 0, 10, 10), "W3")
+          added.setResizeHandler(
+            proc(w: Window, s: Size): bool =
+              calls.add "W3"
+              true
+          )
+          discard wm.addWindow(added)
+        true
+    )
+    w2.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        calls.add "W2"
+        true
+    )
+
+    discard wm.addWindow(w1)
+    discard wm.addWindow(w2)
+
+    wm.dispatchResize(size(100, 50))
+    check calls == @["W1", "W2"]
+
+    wm.dispatchResize(size(120, 60))
+    check not added.isNil
+    check added.manager == wm
+    check calls == @["W1", "W2", "W1", "W2", "W3"]
+
+  test "dispatchResize skips a window hidden during the broadcast":
+    let wm = newWindowManager()
+    let w1 = newWindow(rect(0, 0, 10, 10), "W1")
+    let w2 = newWindow(rect(0, 0, 10, 10), "W2")
+    let w3 = newWindow(rect(0, 0, 10, 10), "W3")
+
+    var calls: seq[string]
+
+    w1.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        calls.add "W1"
+        w2.hide()
+        true
+    )
+    w2.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        calls.add "W2"
+        true
+    )
+    w3.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        calls.add "W3"
+        true
+    )
+
+    discard wm.addWindow(w1)
+    discard wm.addWindow(w2)
+    discard wm.addWindow(w3)
+
+    wm.dispatchResize(size(100, 50))
+
+    # W2 was hidden before its turn.
+    check calls == @["W1", "W3"]
+    check not w2.visible
+
   test "Modal window intercepts events":
     let wm = newWindowManager()
     let normalWindow = newWindow(rect(10, 10, 30, 20), "Normal")
