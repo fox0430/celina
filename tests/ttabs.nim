@@ -708,3 +708,119 @@ suite "Tabs Widget":
     buf = newBuffer(19, 1)
     tabs.render(rect(0, 0, 19, 1), buf)
     check row(buf, 19) == " A │ B │ … │ D │ E "
+
+  test "Active tab stays on the bar when the tabs overflow":
+    proc fiveTabs(activeIndex: int): Tabs =
+      newTabs(
+        @[
+          tab("Alpha", newText("")),
+          tab("Beta", newText("")),
+          tab("Gamma", newText("")),
+          tab("Delta", newText("")),
+          tab("Eps", newText("")),
+        ],
+        activeIndex = activeIndex,
+      )
+
+    proc row(buf: Buffer, w: int): string =
+      for x in 0 ..< w:
+        result.add buf[x, 0].symbol
+
+    # The active tab is last: the bar drops the tabs that do not fit.
+    var buf = newBuffer(16, 1)
+    buf.fill(buf.area, cell("#"))
+    let last = fiveTabs(4)
+    last.render(rect(0, 0, 10, 1), buf)
+    check row(buf, 10) == " De… │ E… "
+    for x in 10 ..< 16:
+      check buf[x, 0].symbol == "#"
+
+    # Hit testing follows the scrolled layout: tabs scrolled out are unreachable.
+    for x in 0 .. 4:
+      check last.tabIndexAt(rect(0, 0, 10, 1), x, 0) == 3
+    check last.tabIndexAt(rect(0, 0, 10, 1), 5, 0) == -1
+    for x in 6 .. 9:
+      check last.tabIndexAt(rect(0, 0, 10, 1), x, 0) == 4
+
+    # A middle active tab keeps the preceding tabs that still fit.
+    buf.fill(buf.area, cell("#"))
+    let middle = fiveTabs(2)
+    middle.render(rect(0, 0, 10, 1), buf)
+    check row(buf, 10) == " B │ G │ D"
+    check middle.tabIndexAt(rect(0, 0, 10, 1), 0, 0) == 1
+    for x in 0 ..< 10:
+      check middle.tabIndexAt(rect(0, 0, 10, 1), x, 0) != 0
+    for x in 10 ..< 16:
+      check buf[x, 0].symbol == "#"
+
+    # The scroll keeps working with an offset area and a bottom bar.
+    var tall = newBuffer(20, 3)
+    tall.fill(tall.area, cell("#"))
+    let bottom = fiveTabs(4).withPosition(Bottom)
+    bottom.render(rect(2, 0, 10, 3), tall)
+    check tall[2, 2].symbol == " "
+    check tall[3, 2].symbol == "D"
+    check tall[12, 2].symbol == "#"
+    let bottomArea = rect(2, 0, 10, 3)
+    check bottom.tabIndexAt(bottomArea, 3, 2) == 3
+    check bottom.tabIndexAt(bottomArea, 11, 2) == 4
+
+  test "Active tab is drawn at every width":
+    proc fiveTabs(activeIndex: int): Tabs =
+      newTabs(
+        @[
+          tab("Alpha", newText("")),
+          tab("Beta", newText("")),
+          tab("Gamma", newText("")),
+          tab("Delta", newText("")),
+          tab("Eps", newText("")),
+        ],
+        activeIndex = activeIndex,
+      )
+
+    for active in 0 .. 4:
+      for width in 1 .. 20:
+        let widget = fiveTabs(active)
+        let area = rect(0, 0, width, 1)
+        var buf = newBuffer(width + 4, 1)
+        buf.fill(buf.area, cell("#"))
+        widget.render(area, buf)
+
+        var activeDrawn = false
+        for x in 0 ..< width:
+          if widget.tabIndexAt(area, x, 0) == active and buf[x, 0].symbol != " ":
+            activeDrawn = true
+        check activeDrawn
+        for x in width ..< width + 4:
+          check buf[x, 0].symbol == "#"
+
+  test "Active tab narrower than its minimum width drops the padding":
+    let widget =
+      newTabs(@[tab("Alpha", newText("")), tab("Eps", newText(""))], activeIndex = 1)
+    for (width, expected) in [(1, "E"), (2, "E…")]:
+      var buf = newBuffer(width, 1)
+      widget.render(rect(0, 0, width, 1), buf)
+      var rendered = ""
+      for x in 0 ..< width:
+        rendered.add buf[x, 0].symbol
+      check rendered == expected
+
+  test "One-column tabs keep their first character":
+    let widget = newTabs(
+      @[
+        tab("Alpha", newText("")),
+        tab("Beta", newText("")),
+        tab("Gamma", newText("")),
+        tab("Delta", newText("")),
+        tab("Eps", newText("")),
+      ]
+    )
+    var buf = newBuffer(12, 1)
+    buf.fill(buf.area, cell("#"))
+    widget.render(rect(0, 0, 8, 1), buf)
+    var rendered = ""
+    for x in 0 ..< 8:
+      rendered.add buf[x, 0].symbol
+    check rendered == "A│B│G│D│"
+    for x in 8 ..< 12:
+      check buf[x, 0].symbol == "#"
