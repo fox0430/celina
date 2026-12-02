@@ -41,6 +41,8 @@ type
     onFocus*: proc() ## Called when the tabs widget gains keyboard focus
     onBlur*: proc() ## Called when the tabs widget loses keyboard focus
     scrollStart: int ## First tab drawn on the bar by the last render
+    scrollKeep: int ## Last tab the last render's layout was built to keep
+    keepWidth: int ## Bar width `scrollKeep` is valid for; 0 when invalid
     barDrawn: bool ## Whether `scrollStart` comes from a render
     barWidth: int ## Width of the bar drawn by the last render
     drawnWidths: seq[int] ## Tab widths drawn by the last render
@@ -103,10 +105,14 @@ proc removeTab*(widget: Tabs, index: int) =
   ## Remove a tab at the given index
   if index >= 0 and index < widget.tabs.len:
     widget.tabs.delete(index)
+    if index <= widget.scrollKeep:
+      widget.scrollKeep -= 1
     if index < widget.scrollStart:
       widget.scrollStart -= 1
     else:
       widget.barDrawn = false
+      if widget.scrollKeep < widget.scrollStart:
+        widget.keepWidth = 0
     # Adjust active index if necessary
     if widget.tabs.len == 0:
       widget.activeIndex = 0
@@ -190,43 +196,82 @@ proc calculateTabWidths(
 
   widths
 
-proc tabsFrom(titles: seq[string], start, availableWidth, dividerWidth: int): seq[int] =
-  ## Widths of the tabs from `start` on. The first one never exceeds the bar.
-  result = calculateTabWidths(titles[start .. ^1], availableWidth, dividerWidth)
-  if result.len > 0:
-    result[0] = min(result[0], availableWidth)
+proc fitsBar(widths: seq[int], availableWidth, dividerWidth: int): bool =
+  var total = -dividerWidth
+  for w in widths:
+    total += w + dividerWidth
+  total <= availableWidth
+
+proc tabsFrom(
+    titles: seq[string], start, active, availableWidth, dividerWidth: int
+): seq[int] =
+  ## Widths of the tabs from `start` on. Tabs after `active` keep their natural
+  ## width and are added while they fit; the first one that does not gets the
+  ## space left (cut at the edge when under 3 cols). The first tab never
+  ## exceeds the bar.
+  result = calculateTabWidths(titles[start .. active], availableWidth, dividerWidth)
+  result[0] = min(result[0], availableWidth)
+  var x = -dividerWidth
+  for w in result:
+    x += w + dividerWidth
+  for i in active + 1 ..< titles.len:
+    let left = availableWidth - x - dividerWidth
+    if left <= 0:
+      break
+    let natural = max(3, titles[i].displayWidth + 2)
+    result.add(
+      if left >= 3:
+        min(natural, left)
+      else:
+        natural
+    )
+    x += dividerWidth + result[^1]
+    if natural > left:
+      break
+
+proc activeFits(
+    widths: seq[int], start, active, availableWidth, dividerWidth: int
+): bool =
+  var x = 0
+  for i in start ..< active:
+    x += widths[i - start] + dividerWidth
+  x + widths[active - start] <= availableWidth
 
 proc calculateVisibleTabs(
-    titles: seq[string], activeIndex, prevStart, availableWidth, dividerWidth: int
-): tuple[start: int, widths: seq[int]] =
+    titles: seq[string],
+    activeIndex, prevStart, prevKeep, availableWidth, dividerWidth: int,
+): tuple[start, keep: int, widths: seq[int]] =
   ## Lay out the tab bar from `prevStart`, scrolling only as far as needed to
   ## keep the active tab's cells inside `availableWidth`. Its title may still
   ## be truncated. Selecting a tab cut at the right edge scrolls it in.
+  ## While the start stays, the layout built for `prevKeep` is reused as long
+  ## as the active tab is drawn whole in it, so selecting a tab already on the
+  ## bar does not move the others.
   if titles.len == 0 or availableWidth <= 0:
-    return (0, @[])
+    return (0, 0, @[])
 
   let active = clamp(activeIndex, 0, titles.len - 1)
   var first = clamp(prevStart, 0, active)
 
   # Show the leading tabs again once everything from them fits.
   for start in 0 ..< first:
-    let widths = tabsFrom(titles, start, availableWidth, dividerWidth)
-    var total = -dividerWidth
-    for w in widths:
-      total += w + dividerWidth
-    if total <= availableWidth:
+    let widths = calculateTabWidths(titles[start .. ^1], availableWidth, dividerWidth)
+    if widths.fitsBar(availableWidth, dividerWidth):
       first = start
       break
 
-  for start in first ..< active:
-    let widths = tabsFrom(titles, start, availableWidth, dividerWidth)
-    var x = 0
-    for i in start ..< active:
-      x += widths[i - start] + dividerWidth
-    if x + widths[active - start] <= availableWidth:
-      return (start, widths)
+  if first == prevStart and prevKeep >= first and prevKeep < titles.len:
+    let widths = tabsFrom(titles, first, prevKeep, availableWidth, dividerWidth)
+    if active < first + widths.len and
+        widths.activeFits(first, active, availableWidth, dividerWidth):
+      return (first, prevKeep, widths)
 
-  (active, tabsFrom(titles, active, availableWidth, dividerWidth))
+  for start in first ..< active:
+    let widths = tabsFrom(titles, start, active, availableWidth, dividerWidth)
+    if widths.activeFits(start, active, availableWidth, dividerWidth):
+      return (start, active, widths)
+
+  (active, active, tabsFrom(titles, active, active, availableWidth, dividerWidth))
 
 proc truncateTitle(title: string, width: int): string =
   ## Truncate a title to fit within the given width
@@ -252,12 +297,13 @@ proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
 
   let titles = widget.tabs.mapIt(it.title)
   let dividerWidth = widget.tabStyle.dividerChar.displayWidth
-  let (start, widths) = calculateVisibleTabs(
-    titles, widget.activeIndex, widget.scrollStart, area.width, dividerWidth
+  let prevKeep = if widget.keepWidth == area.width: widget.scrollKeep else: -1
+  let (start, keep, widths) = calculateVisibleTabs(
+    titles, widget.activeIndex, widget.scrollStart, prevKeep, area.width, dividerWidth
   )
 
   # Safety check for widths array
-  if widths.len != titles.len - start:
+  if widths.len == 0 or start + widths.len > titles.len:
     return 0
 
   var x = area.x
@@ -272,6 +318,8 @@ proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
     return 0
 
   widget.scrollStart = start
+  widget.scrollKeep = keep
+  widget.keepWidth = area.width
   widget.barWidth = area.width
   widget.drawnWidths = widths
   widget.drawnDivider = dividerWidth
@@ -317,7 +365,7 @@ proc renderTabBar(widget: Tabs, area: Rect, buf: var Buffer): int =
 
     x += tabWidth
 
-    if i < widget.tabs.len - 1 and dividerWidth > 0:
+    if offset < widths.len - 1 and dividerWidth > 0:
       let divider =
         widget.tabStyle.dividerChar.truncateToWidth(max(0, area.x + area.width - x))
       if divider.len > 0 and x >= 0 and x < buf.area.width:
@@ -532,10 +580,11 @@ proc tabIndexAt*(widget: Tabs, area: Rect, x, y: int): int =
       (widget.scrollStart, widget.drawnWidths, widget.drawnDivider)
   else:
     dividerWidth = widget.tabStyle.dividerChar.displayWidth
-    (start, widths) = calculateVisibleTabs(
+    (start, _, widths) = calculateVisibleTabs(
       widget.tabs.mapIt(it.title),
       widget.activeIndex,
       widget.scrollStart,
+      if widget.keepWidth == area.width: widget.scrollKeep else: -1,
       area.width,
       dividerWidth,
     )

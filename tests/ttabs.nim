@@ -609,16 +609,16 @@ suite "Tabs Widget":
         ]
       )
 
-    # Every tab gets 3 cols, so the third one starts at col 8 of 10.
+    # Beta starts at col 8 of 10 and is cut at the edge.
     var buf = newBuffer(16, 1)
     buf.fill(buf.area, cell("#"))
     fiveTabs().render(rect(0, 0, 10, 1), buf)
     check buf[8, 0].symbol == " "
-    check buf[9, 0].symbol == "G"
+    check buf[9, 0].symbol == "B"
     for x in 10 ..< 16:
       check buf[x, 0].symbol == "#"
 
-    # Area not at the left edge: the third tab starts at col 11 of 3..11.
+    # Area not at the left edge: Beta starts at col 11 of 3..11.
     buf.fill(buf.area, cell("#"))
     fiveTabs().render(rect(3, 0, 9, 1), buf)
     check buf[11, 0].symbol == " "
@@ -629,7 +629,7 @@ suite "Tabs Widget":
     var tall = newBuffer(16, 3)
     tall.fill(tall.area, cell("#"))
     fiveTabs().withPosition(Bottom).render(rect(0, 0, 10, 3), tall)
-    check tall[9, 2].symbol == "G"
+    check tall[9, 2].symbol == "B"
     for x in 10 ..< 16:
       check tall[x, 2].symbol == "#"
 
@@ -643,14 +643,21 @@ suite "Tabs Widget":
         tab("Gamma", newText("")),
         tab("Delta", newText("")),
       ],
+      activeIndex = 3,
       tabStyle = style,
     )
     var buf = newBuffer(16, 1)
     buf.fill(buf.area, cell("#"))
     wide.render(rect(0, 0, 8, 1), buf)
-    check buf[1, 0].symbol == "｜"
-    check buf[4, 0].symbol == "｜"
-    # One col left for the last divider: it is not drawn.
+    check buf[3, 0].symbol == "｜"
+    check buf[6, 0].symbol == "D"
+    for x in 8 ..< 16:
+      check buf[x, 0].symbol == "#"
+
+    # One col left after Alpha: no divider without a tab after it.
+    buf.fill(buf.area, cell("#"))
+    wide.setActiveTab(0)
+    wide.render(rect(0, 0, 8, 1), buf)
     for x in 7 ..< 16:
       check buf[x, 0].symbol == "#"
 
@@ -680,9 +687,10 @@ suite "Tabs Widget":
       newTabs(@[tab("Alpha", newText("")), tab("Beta", newText(""))], tabStyle = style)
     var buf3 = newBuffer(16, 1)
     buf3.fill(buf3.area, cell("#"))
-    tabbed.render(rect(0, 0, 8, 1), buf3)
+    tabbed.render(rect(0, 0, 10, 1), buf3)
     check buf3[7, 0].symbol == " "
-    for x in 8 ..< 16:
+    check buf3[9, 0].symbol == "B"
+    for x in 10 ..< 16:
       check buf3[x, 0].symbol == "#"
 
   test "Shrunk tab titles keep their first characters":
@@ -693,7 +701,8 @@ suite "Tabs Widget":
         tab("日本語", newText("")),
         tab("Delta", newText("")),
         tab("Eps", newText("")),
-      ]
+      ],
+      activeIndex = 4,
     )
     proc row(buf: Buffer, w: int): string =
       for x in 0 ..< w:
@@ -746,7 +755,7 @@ suite "Tabs Widget":
     buf.fill(buf.area, cell("#"))
     let middle = fiveTabs(2)
     middle.render(rect(0, 0, 10, 1), buf)
-    check row(buf, 10) == " B │ G │ D"
+    check row(buf, 10) == " Be… │ G… "
     check middle.tabIndexAt(rect(0, 0, 10, 1), 0, 0) == 1
     for x in 0 ..< 10:
       check middle.tabIndexAt(rect(0, 0, 10, 1), x, 0) != 0
@@ -797,8 +806,8 @@ suite "Tabs Widget":
     # Hit testing uses the drawn bar until the next render.
     widget.activeIndex = 0
     check widget.tabIndexAt(area, 6, 0) == 3
-    check widget.draw() == " A │ B │ G │"
-    check widget.tabIndexAt(area, 6, 0) == 1
+    check widget.draw() == " Alpha │ B… "
+    check widget.tabIndexAt(area, 8, 0) == 1
 
     # Leading tabs come back once the whole bar fits.
     widget.activeIndex = 4
@@ -978,22 +987,68 @@ suite "Tabs Widget":
         rendered.add buf[x, 0].symbol
       check rendered == expected
 
-  test "One-column tabs keep their first character":
-    let widget = newTabs(
-      @[
-        tab("Alpha", newText("")),
-        tab("Beta", newText("")),
-        tab("Gamma", newText("")),
-        tab("Delta", newText("")),
-        tab("Eps", newText("")),
-      ]
+  test "Tabs after the active one do not shrink it":
+    var tabList: seq[Tab]
+    for i in 0 .. 11:
+      tabList.add tab("Tab" & $i, newText(""))
+    let widget = newTabs(tabList)
+    let area = rect(0, 0, 20, 1)
+
+    proc draw(widget: Tabs): string =
+      var buf = newBuffer(20, 1)
+      widget.render(area, buf)
+      for x in 0 ..< 20:
+        result.add buf[x, 0].symbol
+
+    check widget.draw() == " Tab0 │ Tab1 │ Tab2 "
+    check widget.tabIndexAt(area, 19, 0) == 2
+
+    # Selecting a tab on the bar keeps the bar.
+    widget.setActiveTab(2)
+    check widget.draw() == " Tab0 │ Tab1 │ Tab2 "
+
+    # Selecting a narrowed tab on the bar keeps the bar too.
+    let abg = newTabs(
+      @[tab("Alpha", newText("")), tab("Beta", newText("")), tab("Gamma", newText(""))]
+    )
+    proc draw12(widget: Tabs): string =
+      var buf = newBuffer(12, 1)
+      widget.render(rect(0, 0, 12, 1), buf)
+      for x in 0 ..< 12:
+        result.add buf[x, 0].symbol
+
+    check abg.draw12() == " Alpha │ B… "
+    abg.setActiveTab(1)
+    check abg.draw12() == " Alpha │ B… "
+
+    # Removing a tab that is not on the bar keeps the bar.
+    var names: seq[Tab]
+    for t in ["Alphabet", "Bravo12", "Charlie", "Delta", "Echo", "Foxtrot"]:
+      names.add tab(t, newText(""))
+    let removed = newTabs(names, activeIndex = 3)
+    check removed.draw() == " Al… │ B… │ C… │ D… "
+    removed.setActiveTab(1)
+    removed.removeTab(5)
+    check removed.tabIndexAt(rect(0, 0, 20, 1), 7, 0) == 1
+    check removed.withBorder(false).tabIndexAt(rect(0, 0, 20, 1), 7, 0) == 1
+    check removed.draw() == " Al… │ B… │ C… │ D… "
+
+    # A tab with no column left is not drawn, nor the divider before it.
+    let three = newTabs(
+      @[tab("Alpha", newText("")), tab("Beta", newText("")), tab("Gamma", newText(""))]
     )
     var buf = newBuffer(12, 1)
     buf.fill(buf.area, cell("#"))
-    widget.render(rect(0, 0, 8, 1), buf)
+    three.render(rect(0, 0, 8, 1), buf)
     var rendered = ""
-    for x in 0 ..< 8:
+    for x in 0 ..< 7:
       rendered.add buf[x, 0].symbol
-    check rendered == "A│B│G│D│"
-    for x in 8 ..< 12:
+    check rendered == " Alpha "
+    for x in 7 ..< 12:
       check buf[x, 0].symbol == "#"
+
+    # A bar narrower than the minimum tab shows the active tab alone.
+    buf.fill(buf.area, cell("#"))
+    three.render(rect(0, 0, 2, 1), buf)
+    check buf[0, 0].symbol == "A"
+    check buf[1, 0].symbol == "…"
