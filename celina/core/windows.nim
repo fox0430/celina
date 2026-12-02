@@ -813,6 +813,11 @@ proc dispatchResize*(wm: WindowManager, newSize: Size) =
   ## size change is detected. The return value of each handler is
   ## ignored because resize is a broadcast event, not a routed one.
   ##
+  ## A handler may add or remove windows: the broadcast visits the windows
+  ## the manager owns when it starts, skipping any that are no longer owned
+  ## or visible when their turn comes. A window added during the broadcast
+  ## is not notified of this size; the handler that adds it should size it.
+  ##
   ## Exceptions raised by a handler are swallowed so one window's
   ## failure does not block the others. We catch `Exception` (rather
   ## than the narrower `CatchableError`) because resize handlers have
@@ -825,8 +830,11 @@ proc dispatchResize*(wm: WindowManager, newSize: Size) =
   ## the program before reaching this handler, so programmer bugs still
   ## surface. With `--panics:off` (default) Defects are caught and the
   ## broadcast continues.
-  for window in wm.windows:
-    if window.resizeHandler.isSome() and window.visible:
+  let windows = wm.windows
+  for window in windows:
+    if window.managerRef != wm or not window.visible:
+      continue
+    if window.resizeHandler.isSome():
       try:
         discard window.resizeHandler.get()(window, newSize)
       except Exception:
