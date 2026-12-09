@@ -46,21 +46,40 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # macOS gets Nim from Homebrew, so key the cache on the version brew
+      # will install rather than on matrix.nim-version.
+      - name: Resolve Nim toolchain
+        id: toolchain
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          NIM_VERSION: ${{ matrix.nim-version }}
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            if [ "$NIM_VERSION" != "stable" ]; then
+              echo "::error::macOS installs Nim from Homebrew and only supports nim-version 'stable' (got '$NIM_VERSION')"
+              exit 1
+            fi
+            version=$(brew info --json=v2 nim | jq -r '.formulae[0].versions.stable')
+            echo "key=brew-$version" >> "$GITHUB_OUTPUT"
+          else
+            echo "key=$NIM_VERSION" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Cache nimble
         id: cache-nimble
         uses: actions/cache@v6
         with:
           path: ~/.nimble
-          key: ${{ runner.os }}-nimble-v2-${{ matrix.nim-version }}-${{ hashFiles('*.nimble') }}
+          key: ${{ runner.os }}-nimble-v3-${{ steps.toolchain.outputs.key }}-${{ hashFiles('*.nimble') }}
           restore-keys: |
-            ${{ runner.os }}-nimble-v2-${{ matrix.nim-version }}-
+            ${{ runner.os }}-nimble-v3-${{ steps.toolchain.outputs.key }}-
 
       - name: Setup Nim (stable/release)
         uses: jiro4989/setup-nim-action@v2
         with:
           nim-version: ${{ matrix.nim-version }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-        if: matrix.nim-version != 'devel'
+        if: runner.os != 'macOS' && matrix.nim-version != 'devel'
 
       - name: Setup Nim (devel)
         uses: jiro4989/setup-nim-action@v2
@@ -68,7 +87,17 @@ jobs:
           nim-version: ${{ matrix.nim-version }}
           use-nightlies: true
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-        if: matrix.nim-version == 'devel'
+        if: runner.os != 'macOS' && matrix.nim-version == 'devel'
+
+      - name: Setup Nim (macOS)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          brew install nim
+          echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
+          nim -v
+          nimble -v
+        if: runner.os == 'macOS'
 
       - name: Install chronos
         run: nimble install chronos -y
