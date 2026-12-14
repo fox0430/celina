@@ -53,6 +53,15 @@ suite "Mouse Logic - X10 Format Parsing":
     check result.x == 17
     check result.y == 27
 
+  test "Wheel left and right events":
+    let left = parseMouseDataX10([char(0x62), char(50), char(60)])
+    check left.button == WheelLeft
+    check left.kind == Press
+
+    let right = parseMouseDataX10([char(0x63), char(50), char(60)])
+    check right.button == WheelRight
+    check right.kind == Press
+
   test "Drag event":
     let data: array[3, char] = [char(0x40), char(40), char(50)]
     let result = parseMouseDataX10(data)
@@ -148,6 +157,21 @@ suite "Mouse Logic - SGR Format Parsing":
 
     check result.button == WheelDown
     check result.kind == Press
+
+  test "Wheel left and right":
+    let left = parseMouseDataSGR(0x42, 12, 22, false)
+    check left.button == WheelLeft
+    check left.kind == Press
+
+    let right = parseMouseDataSGR(0x43, 12, 22, false)
+    check right.button == WheelRight
+    check right.kind == Press
+
+  test "Wheel with modifiers keeps its direction":
+    # 0x42 + Shift (0x04) + Ctrl (0x10)
+    let result = parseMouseDataSGR(0x56, 12, 22, false)
+    check result.button == WheelLeft
+    check result.modifiers == {Shift, Ctrl}
 
   test "Drag with button 0":
     let result = parseMouseDataSGR(0x20, 10, 20, false)

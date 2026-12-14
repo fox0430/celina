@@ -76,8 +76,8 @@ suite "Mouse Button Types":
     check WheelUp != WheelDown
 
   test "All mouse button types exist":
-    var buttons = @[Left, Right, Middle, WheelUp, WheelDown]
-    check buttons.len == 5
+    var buttons = @[Left, Right, Middle, WheelUp, WheelDown, WheelLeft, WheelRight]
+    check buttons.len == 7
 
 suite "Mouse Event Kinds":
   test "Mouse event kinds are distinct":

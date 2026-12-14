@@ -13,6 +13,8 @@ type
     Middle
     WheelUp
     WheelDown
+    WheelLeft
+    WheelRight
     NoButton ## No button (motion-only events such as Move)
 
   MouseEventKind* = enum
@@ -51,6 +53,14 @@ proc parseMouseModifiers*(buttonByte: int): set[KeyModifier] =
   if (buttonByte and 0x10) != 0:
     result.incl(Ctrl)
 
+proc wheelButton(buttonCode: int): MouseButton =
+  ## Codes 64-67 are wheel up, down, left and right.
+  case buttonCode and 0x03
+  of 0: WheelUp
+  of 1: WheelDown
+  of 2: WheelLeft
+  else: WheelRight
+
 proc parseMouseDataX10*(data: array[3, char]): MouseEventData =
   ## Parse X10 mouse format data (pure function, no I/O)
   ##
@@ -76,11 +86,7 @@ proc parseMouseDataX10*(data: array[3, char]): MouseEventData =
   var kind: MouseEventKind
 
   if isWheel:
-    # X10 wheel events: bit 0 indicates direction
-    if (buttonCode and 0x01) != 0:
-      button = WheelDown
-    else:
-      button = WheelUp
+    button = wheelButton(buttonCode)
     kind = Press
   else:
     case buttonInfo
@@ -126,11 +132,7 @@ proc parseMouseDataSGR*(
   var kind: MouseEventKind
 
   if isWheel:
-    # Wheel events: button_code 64 (0x40) = WheelUp, 65 (0x41) = WheelDown
-    if (buttonCode and 0x01) != 0:
-      button = WheelDown
-    else:
-      button = WheelUp
+    button = wheelButton(buttonCode)
     kind = Press
   else:
     case buttonInfo
