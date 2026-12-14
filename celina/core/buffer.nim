@@ -177,31 +177,26 @@ proc cell*(
     symbol: string = " ", style: Style = defaultStyle(), hyperlink: string = ""
 ): Cell {.inline.} =
   ## Create a new Cell. Sanitizes `symbol` and `hyperlink` for safe output.
-  Cell(
-    symbol: sanitizeCellSymbol(symbol),
-    style: style,
-    hyperlink: sanitizeHyperlink(hyperlink),
-  )
+  # `style` is assigned after construction, as in `setCell`.
+  result =
+    Cell(symbol: sanitizeCellSymbol(symbol), hyperlink: sanitizeHyperlink(hyperlink))
+  result.style = style
 
 proc cell*(
     symbol: char, style: Style = defaultStyle(), hyperlink: string = ""
 ): Cell {.inline.} =
   ## Create a new Cell from a character
-  Cell(
-    symbol: sanitizeCellSymbol($symbol),
-    style: style,
-    hyperlink: sanitizeHyperlink(hyperlink),
-  )
+  result =
+    Cell(symbol: sanitizeCellSymbol($symbol), hyperlink: sanitizeHyperlink(hyperlink))
+  result.style = style
 
 proc cell*(
     symbol: Rune, style: Style = defaultStyle(), hyperlink: string = ""
 ): Cell {.inline.} =
   ## Create a new Cell from a Rune
-  Cell(
-    symbol: sanitizeCellSymbol($symbol),
-    style: style,
-    hyperlink: sanitizeHyperlink(hyperlink),
-  )
+  result =
+    Cell(symbol: sanitizeCellSymbol($symbol), hyperlink: sanitizeHyperlink(hyperlink))
+  result.style = style
 
 # Cell utilities
 proc isEmpty*(cell: Cell): bool {.inline.} =
@@ -1139,7 +1134,10 @@ proc setCell*(
     return
   if width == 2 and x + 1 >= buffer.area.width:
     return
-  var written = Cell(symbol: symbol, style: style, hyperlink: hyperlink)
+  # Assigned after construction: as a constructor field, `style` costs an
+  # out-of-line `=dup` call per cell.
+  var written = Cell(symbol: symbol, hyperlink: hyperlink)
+  written.style = style
   written.sanitize()
   # The declaration reserved two columns, so blank the second one when the
   # glyph only takes one (a sanitized symbol, or an over-declared width).
