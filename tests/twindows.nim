@@ -106,6 +106,17 @@ suite "Window Tests":
     check window.visible == true
     check window.area == area
 
+  test "Maximize re-applies a new screen area":
+    let window = newWindow(rect(10, 10, 30, 15), "Test")
+
+    window.maximize(rect(0, 0, 80, 24))
+    window.maximize(rect(0, 0, 100, 40))
+
+    check window.state == wsMaximized
+    check window.area == rect(0, 0, 100, 40)
+    check window.contentArea == rect(1, 1, 98, 38)
+    check window.buffer.area == rect(0, 0, 98, 38)
+
 suite "WindowManager Tests":
   test "Create empty window manager":
     let wm = newWindowManager()
