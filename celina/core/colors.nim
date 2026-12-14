@@ -54,6 +54,7 @@ type
     indexed*: Color # kind == Indexed
     rgb*: RgbColor # kind == Rgb
     indexed256*: uint8 # kind == Indexed256, 0-255 color index
+    pad: array[2, uint8] # 8 bytes: a 6-byte return stalls on store forwarding
 
   StyleModifier* = enum
     ## Text modifiers/attributes
