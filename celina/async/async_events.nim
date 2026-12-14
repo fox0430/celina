@@ -15,7 +15,6 @@ import
 const
   ByteWaitSliceMs = 2
   EscapeWaitMs = 20 ## How long a lone ESC waits to be a sequence start.
-  PasteReadBytes = 65536 ## The most paste content one read takes.
 
 type
   AsyncEventError* = object of CatchableError
