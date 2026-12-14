@@ -323,7 +323,8 @@ proc positionForOffset(sb: Scrollbar, offset, trackLen: int): int =
   clamp((offset * maxPos) div (trackLen - 1), 0, maxPos)
 
 proc handleMouseEvent*(sb: Scrollbar, event: MouseEvent, area: Rect): EventResult =
-  ## Wheel scrolls by one item; a left click on the bar jumps the thumb to
+  ## Wheel scrolls by one item (horizontal wheel only on horizontal bars);
+  ## a left click on the bar jumps the thumb to
   ## that point. Both route through `setPosition`, so `onChange` fires on any
   ## real movement. Returns `erConsume` when the event moved (or could move)
   ## the bar, `erContinue` otherwise.
@@ -337,6 +338,12 @@ proc handleMouseEvent*(sb: Scrollbar, event: MouseEvent, area: Rect): EventResul
       return erConsume
     of WheelDown:
       sb.scrollBy(1)
+      return erConsume
+    of WheelLeft, WheelRight:
+      # Sideways scrolling only moves a horizontal bar.
+      if sb.isVertical:
+        return erContinue
+      sb.scrollBy(if event.button == WheelLeft: -1 else: 1)
       return erConsume
     of Left:
       let vertical = sb.isVertical

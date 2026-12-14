@@ -204,6 +204,26 @@ suite "Scrollbar Widget Tests":
       check sb.handleMouseEvent(up, area) == erConsume
       check sb.position == 5
 
+    test "horizontal wheel scrolls a horizontal bar":
+      let sb = scrollbar(sbHorizontalBottom, 100, 20, 5)
+      let area = rect(0, 0, 10, 1)
+
+      let right = MouseEvent(kind: Press, button: WheelRight, x: 0, y: 0)
+      check sb.handleMouseEvent(right, area) == erConsume
+      check sb.position == 6
+
+      let left = MouseEvent(kind: Press, button: WheelLeft, x: 0, y: 0)
+      check sb.handleMouseEvent(left, area) == erConsume
+      check sb.position == 5
+
+    test "horizontal wheel does not move a vertical bar":
+      let sb = scrollbar(sbVerticalRight, 100, 20, 5)
+      let area = rect(0, 0, 1, 10)
+      for button in [WheelLeft, WheelRight]:
+        let ev = MouseEvent(kind: Press, button: button, x: 0, y: 0)
+        check sb.handleMouseEvent(ev, area) == erContinue
+        check sb.position == 5
+
     test "non-scrollable ignores events":
       let sb = scrollbar(sbVerticalRight, 5, 20, 0)
       let area = rect(0, 0, 1, 10)

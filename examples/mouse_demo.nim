@@ -74,6 +74,10 @@ proc handleMouseEvent(demo: MouseDemo, mouse: MouseEvent) =
       demo.addMessage(
         &"Wheel down at ({mouse.x}, {mouse.y}) {modStr}(offset: {demo.wheelOffset})"
       )
+    of WheelLeft:
+      demo.addMessage(&"Wheel left at ({mouse.x}, {mouse.y}) {modStr}")
+    of WheelRight:
+      demo.addMessage(&"Wheel right at ({mouse.x}, {mouse.y}) {modStr}")
     of NoButton:
       discard
   of Release:

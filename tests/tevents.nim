@@ -758,7 +758,9 @@ suite "Events Module Tests":
       check MouseButton.Middle.ord == 2
       check MouseButton.WheelUp.ord == 3
       check MouseButton.WheelDown.ord == 4
-      check MouseButton.NoButton.ord == 5
+      check MouseButton.WheelLeft.ord == 5
+      check MouseButton.WheelRight.ord == 6
+      check MouseButton.NoButton.ord == 7
 
     test "MouseEventKind enum values":
       check MouseEventKind.Press.ord == 0
