@@ -3,7 +3,7 @@
 ## This module provides color definitions, styling options, and utilities
 ## for terminal text formatting.
 
-import std/[strformat, strutils, math]
+import std/[strformat, strutils, math, hashes]
 
 ## Note on Style.default() vs defaultStyle():
 ## ==========================================
@@ -46,16 +46,14 @@ type
     Indexed256 # 256-color palette
     Default # Use terminal default
 
-  ColorValue* = object ## Union type for different color formats
-    case kind*: ColorKind
-    of Indexed:
-      indexed*: Color
-    of Rgb:
-      rgb*: RgbColor
-    of Indexed256:
-      indexed256*: uint8 # 0-255 color index
-    of Default:
-      discard
+  ColorValue* = object
+    ## A color in one of several formats. Only the field matching `kind`
+    ## is meaningful. Not a case object, so copying a Style stays a plain
+    ## memory copy.
+    kind*: ColorKind
+    indexed*: Color # kind == Indexed
+    rgb*: RgbColor # kind == Rgb
+    indexed256*: uint8 # kind == Indexed256, 0-255 color index
 
   StyleModifier* = enum
     ## Text modifiers/attributes
@@ -123,6 +121,23 @@ proc `==`*(a, b: ColorValue): bool =
 proc `==`*(a, b: Style): bool {.inline.} =
   ## Compare two Style objects
   a.fg == b.fg and a.bg == b.bg and a.modifiers == b.modifiers
+
+proc hash*(c: ColorValue): Hash =
+  ## Hashes only the field matching `kind`, consistent with `==`.
+  var h = hash(c.kind)
+  case c.kind
+  of Indexed:
+    h = h !& hash(c.indexed)
+  of Rgb:
+    h = h !& hash(c.rgb.r) !& hash(c.rgb.g) !& hash(c.rgb.b)
+  of Indexed256:
+    h = h !& hash(c.indexed256)
+  of Default:
+    discard
+  !$h
+
+proc hash*(s: Style): Hash =
+  !$(hash(s.fg) !& hash(s.bg) !& hash(s.modifiers))
 
 # Color constructors
 proc color*(c: Color): ColorValue {.inline.} =

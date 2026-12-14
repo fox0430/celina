@@ -1,6 +1,6 @@
 # Test suite for Colors module
 
-import std/[unittest, strutils]
+import std/[unittest, strutils, sets]
 
 import ../celina/core/colors
 
@@ -811,3 +811,18 @@ suite "Colors Module Tests":
       let c = defaultColor()
       let custom = RgbColor(r: 200, g: 200, b: 200)
       check c.toRgb(custom) == custom
+
+  suite "Hash Tests":
+    test "hash ignores fields of another kind":
+      var c = rgb(1, 2, 3)
+      c.kind = Default
+      check c == defaultColor()
+      check hash(c) == hash(defaultColor())
+      let s = toHashSet([defaultColor()])
+      check c in s
+
+    test "Style hash matches equality":
+      var a = style(Red, Blue)
+      a.fg.rgb = RgbColor(r: 9)
+      check a == style(Red, Blue)
+      check hash(a) == hash(style(Red, Blue))
