@@ -255,6 +255,33 @@ suite "Escape Sequence Logic Tests":
       check output == "ab"
       check consumed == "ab\x1b[201~".len
 
+    test "feedPasteEnd matches stepPasteEnd however the input is split":
+      for input in [
+        "plain", "ab\x1b[201~more", "\x1b[201~", "a\x1b[200~b\x1b[201~",
+        "\x1b\x1b[201~x", "\x1b[\x1b[201~", "\x1b[202~done", "text\x1b[20",
+        "\x1b[201X\x1b[201~~",
+      ]:
+        var state = PesNone
+        var pending = ""
+        var output = ""
+        var consumed = -1
+        for i, ch in input:
+          if stepPasteEnd(state, pending, ch, output):
+            consumed = i + 1
+            break
+        for cut in 0 .. input.len:
+          var s = PesNone
+          var p = ""
+          var o = ""
+          var used = feedPasteEnd(s, p, input[0 ..< cut], o)
+          if used < 0:
+            used = feedPasteEnd(s, p, input[cut ..^ 1], o)
+            if used >= 0:
+              used += cut
+          check used == consumed
+          check o == output
+          check p == pending
+
   suite "Cursor Position Report":
     test "a lone reply gives the 0-based position":
       let r = extractCursorReply("\x1b[24;80R")
