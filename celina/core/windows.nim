@@ -61,8 +61,12 @@ type
       ## `{.cursor.}` makes this a non-counted back-reference so that
       ## the parent/child cycle (manager <-> windows) is broken under
       ## --mm:arc/orc and the window does not keep the manager alive.
-    resizable*: bool ## Whether window can be resized
-    movable*: bool ## Whether window can be moved
+    resizable*: bool
+      ## Whether `resize` may change the size; `maximize`,
+      ## `restore` and `setArea` set it regardless.
+    movable*: bool
+      ## Whether `move` may change the position; `maximize`,
+      ## `restore` and `setArea` set it regardless.
     modal*: bool ## Whether window is modal
     # Event handlers
     eventHandler*: Option[WindowEventHandler] ## General event handler
@@ -383,11 +387,16 @@ proc minimize*(window: Window) =
   window.hide()
 
 proc maximize*(window: Window, screenArea: Rect) =
-  ## Maximize the window to fill the screen area
-  if window.state != wsMaximized:
-    window.state = wsMaximized
-    window.area = screenArea
-    window.updateContentArea()
+  ## Maximize the window to fill the screen area.
+  ##
+  ## Calling it again with a new area moves an already maximized window, so a
+  ## resize handler can keep the window in step with the screen.
+  ##
+  ## Visibility is unchanged: a hidden window stays hidden (use `show`).
+  ## `move`, `resize` and `setArea` keep the maximized state.
+  window.state = wsMaximized
+  window.area = screenArea
+  window.updateContentArea()
 
 proc restore*(window: Window, originalArea: Rect) =
   ## Restore window from minimized/maximized state. Focus as in `show`.
