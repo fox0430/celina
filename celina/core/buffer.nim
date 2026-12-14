@@ -94,10 +94,11 @@ proc isWellFormedUtf8(s: string): bool =
     inc i, n
   true
 
-proc sanitizeControls(s: string, replaceWithSpace: bool): string =
-  ## Shared body of `sanitizeCellSymbol` and `sanitizeHyperlink`.
+proc rewriteControls(s: string, replaceWithSpace: bool, rewritten: var string): bool =
+  ## Shared body of `sanitizeCellSymbol` and `sanitizeHyperlink`. Returns false
+  ## for a clean `s`; otherwise sets `rewritten` to its replacement.
   if s.len == 0:
-    return s
+    return false
   var hasHigh = false
   var hasControl = false
   for c in s:
@@ -109,18 +110,20 @@ proc sanitizeControls(s: string, replaceWithSpace: bool): string =
     if hasControl and hasHigh:
       break
   if not hasControl and not hasHigh:
-    return s
+    return false
   if not hasHigh:
     # Every byte is ASCII, so the probe above is exact.
     if replaceWithSpace:
-      return " "
-    result = newStringOfCap(s.len)
+      rewritten = " "
+      return true
+    rewritten = newStringOfCap(s.len)
     for c in s:
       if not isC0OrDel(ord(c)):
-        result.add(c)
-    return result
+        rewritten.add(c)
+    return true
   if not isWellFormedUtf8(s):
-    return (if replaceWithSpace: " " else: "")
+    rewritten = (if replaceWithSpace: " " else: "")
+    return true
   # Well-formed, so controls are C0/DEL bytes or C1 as `C2 80..C2 9F`; a byte
   # scan lets clean input skip the rune decode.
   var needsRewrite = false
@@ -132,13 +135,24 @@ proc sanitizeControls(s: string, replaceWithSpace: bool): string =
       break
     inc i, (if b < 0x80: 1 else: utf8ByteLength(b))
   if not needsRewrite:
-    return s
+    return false
   if replaceWithSpace:
-    return " "
-  result = newStringOfCap(s.len)
+    rewritten = " "
+    return true
+  rewritten = newStringOfCap(s.len)
   for r in s.toRunes:
     if not isControlCode(int(r)):
-      result.add($r)
+      rewritten.add($r)
+  true
+
+proc sanitizeControlsInPlace(s: var string, replaceWithSpace: bool) =
+  var rewritten: string
+  if rewriteControls(s, replaceWithSpace, rewritten):
+    s = move rewritten
+
+proc sanitizeControls(s: string, replaceWithSpace: bool): string =
+  if not rewriteControls(s, replaceWithSpace, result):
+    result = s
 
 proc sanitizeCellSymbol*(s: string): string =
   ## Collapse a symbol that contains C0/C1/DEL or is not well-formed UTF-8 to a
@@ -150,12 +164,14 @@ proc sanitizeHyperlink*(s: string): string =
   ## Strip C0/C1/DEL for an OSC 8 sequence. Ill-formed UTF-8 yields `""`.
   sanitizeControls(s, replaceWithSpace = false)
 
-proc sanitized(c: Cell): Cell {.inline.} =
-  Cell(
-    symbol: sanitizeCellSymbol(c.symbol),
-    style: c.style,
-    hyperlink: sanitizeHyperlink(c.hyperlink),
-  )
+proc sanitize(c: var Cell) =
+  ## Sanitize `c`'s symbol and hyperlink in place; a clean cell is not copied.
+  sanitizeControlsInPlace(c.symbol, replaceWithSpace = true)
+  sanitizeControlsInPlace(c.hyperlink, replaceWithSpace = false)
+
+proc sanitized(c: sink Cell): Cell =
+  result = c
+  result.sanitize()
 
 proc cell*(
     symbol: string = " ", style: Style = defaultStyle(), hyperlink: string = ""
@@ -619,48 +635,62 @@ proc `[]`*(buffer: Buffer, pos: Position): Cell {.inline.} =
   ## Get cell at position
   buffer[pos.x, pos.y]
 
-proc storeCell(buffer: var Buffer, x, y: int, safeCell: Cell) =
+proc isWideLead(cell: Cell): bool {.inline.} =
+  not cell.isShadow and cellWidth(cell) == 2
+
+proc blankInPlace(cell: var Cell) {.inline.} =
+  ## Turn `cell` into a blank that keeps its style, dropping the hyperlink.
+  cell.symbol = " "
+  cell.hyperlink = ""
+
+proc storeCell(buffer: var Buffer, x, y: int, safeCell: sink Cell) =
   ## Body of `[]=` for an in-bounds, already sanitized cell.
   ##
   ## Enforces the wide-pair invariant: a width-2 lead gets an empty shadow at
   ## x + 1, an empty cell is kept only as the shadow of a width-2 lead at
   ## x - 1, and a width-2 lead in the last column becomes a blank.
+  ##
+  ## Neighbours are read in place and `safeCell` is moved in, so this proc
+  ## copies no cell itself.
   var newCell = safeCell
 
-  if newCell.isShadow:
-    let leftIsWideLead =
-      x > 0 and not buffer.content[y][x - 1].isShadow and
-      cellWidth(buffer.content[y][x - 1]) == 2
-    if not leftIsWideLead:
-      newCell = cell(" ", newCell.style)
+  if newCell.isShadow and not (x > 0 and buffer.content[y][x - 1].isWideLead):
+    newCell.blankInPlace()
 
   var newWidth = cellWidth(newCell)
   if newWidth == 2 and x + 1 >= buffer.area.width:
     # No column for the shadow: fall back to a blank.
-    newCell = cell(" ", newCell.style)
+    newCell.blankInPlace()
     newWidth = 1
 
   let isShadowWrite = newCell.isShadow
   var minX = x
   var maxX = x
 
-  if not isShadowWrite and x > 0:
-    let leftCell = buffer.content[y][x - 1]
-    if not leftCell.isShadow and cellWidth(leftCell) == 2:
-      buffer.content[y][x - 1] = cell(" ", leftCell.style)
-      minX = x - 1
+  if not isShadowWrite and x > 0 and buffer.content[y][x - 1].isWideLead:
+    buffer.content[y][x - 1].blankInPlace()
+    minX = x - 1
 
-  let oldCell = buffer.content[y][x]
-  if not oldCell.isShadow and cellWidth(oldCell) == 2 and x + 1 < buffer.area.width:
-    buffer.content[y][x + 1] = cell(" ", oldCell.style)
+  if buffer.content[y][x].isWideLead and x + 1 < buffer.area.width:
+    buffer.content[y][x + 1].blankInPlace()
+    buffer.content[y][x + 1].style = buffer.content[y][x].style
     maxX = x + 1
-
-  buffer.content[y][x] = newCell
 
   if newWidth == 2:
     # The shadow goes through the same invariant, so a wide lead it
     # overwrites also clears the shadow beyond it.
-    buffer.storeCell(x + 1, y, cell("", newCell.style, newCell.hyperlink))
+    buffer.content[y][x] = move newCell
+    buffer.storeCell(
+      x + 1,
+      y,
+      Cell(
+        symbol: "",
+        style: buffer.content[y][x].style,
+        hyperlink: buffer.content[y][x].hyperlink,
+      ),
+    )
+  else:
+    buffer.content[y][x] = move newCell
 
   # markDirty(min) then markDirty(max) expands the region to cover the
   # whole [minX..maxX] range; x always sits inside so we don't mark it
@@ -670,7 +700,7 @@ proc storeCell(buffer: var Buffer, x, y: int, safeCell: Cell) =
   if maxX != minX:
     buffer.markDirty(maxX, y)
 
-proc `[]=`*(buffer: var Buffer, x, y: int, newCell: Cell) =
+proc `[]=`*(buffer: var Buffer, x, y: int, newCell: sink Cell) =
   ## Set cell at coordinates.
   ##
   ## Maintains wide-character consistency:
@@ -692,9 +722,11 @@ proc `[]=`*(buffer: var Buffer, x, y: int, newCell: Cell) =
   ## column, so use `setCell`, which blanks both columns.
   if not (x >= 0 and x < buffer.area.width and y >= 0 and y < buffer.area.height):
     return
-  buffer.storeCell(x, y, newCell.sanitized)
+  var safe = newCell
+  safe.sanitize()
+  buffer.storeCell(x, y, move safe)
 
-proc `[]=`*(buffer: var Buffer, pos: Position, cell: Cell) {.inline.} =
+proc `[]=`*(buffer: var Buffer, pos: Position, cell: sink Cell) {.inline.} =
   ## Set cell at position
   buffer[pos.x, pos.y] = cell
 
@@ -1081,7 +1113,7 @@ proc foldZeroWidthRune*(buffer: var Buffer, x, y: int, rune: Rune) =
 proc setCell*(
     buffer: var Buffer,
     x, y: int,
-    symbol: string,
+    symbol: sink string,
     width: int,
     style: Style = defaultStyle(),
     hyperlink: string = "",
@@ -1094,7 +1126,8 @@ proc setCell*(
   ## second cell, the character is not written.
   ## Caller is responsible for providing correct width.
   ##
-  ## Wide-character consistency is maintained via `[]=` (see its doc).
+  ## Checks bounds and sanitizes like `[]=`, then writes through `storeCell`,
+  ## the body `[]=` shares, so wide-character consistency follows the `[]=` doc.
   ##
   ## Unlike `setString`/`setRunes`, this does NOT fold zero-width runes
   ## (combining marks, ZWJ, variation selectors) into the preceding cell — it
@@ -1106,13 +1139,14 @@ proc setCell*(
     return
   if width == 2 and x + 1 >= buffer.area.width:
     return
-  let safe = sanitizeCellSymbol(symbol)
-  # `[]=` places the shadow of a width-2 lead itself.
-  let written = Cell(symbol: safe, style: style, hyperlink: hyperlink)
-  buffer[x, y] = written
-  if width == 2 and cellWidth(written) != 2:
-    # The declaration reserved two columns, so blank the second one when the
-    # glyph only takes one (a sanitized symbol, or an over-declared width).
+  var written = Cell(symbol: symbol, style: style, hyperlink: hyperlink)
+  written.sanitize()
+  # The declaration reserved two columns, so blank the second one when the
+  # glyph only takes one (a sanitized symbol, or an over-declared width).
+  let blankSecond = width == 2 and cellWidth(written) != 2
+  # `storeCell` places the shadow of a width-2 lead itself.
+  buffer.storeCell(x, y, move written)
+  if blankSecond:
     buffer[x + 1, y] = cell(" ", style, hyperlink)
 
 proc setCell*(
@@ -1129,7 +1163,7 @@ proc setCell*(
 proc setCell*(
     buffer: var Buffer,
     pos: Position,
-    symbol: string,
+    symbol: sink string,
     width: int,
     style: Style = defaultStyle(),
     hyperlink: string = "",
