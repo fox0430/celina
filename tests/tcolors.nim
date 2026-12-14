@@ -1,6 +1,6 @@
 # Test suite for Colors module
 
-import std/[unittest, strutils, sets]
+import std/[unittest, strutils, sets, typetraits]
 
 import ../celina/core/colors
 
@@ -826,3 +826,9 @@ suite "Colors Module Tests":
       a.fg.rgb = RgbColor(r: 9)
       check a == style(Red, Blue)
       check hash(a) == hash(style(Red, Blue))
+
+  suite "Layout Tests":
+    test "ColorValue is 8 bytes and copyable as memory":
+      check sizeof(ColorValue) == 8
+      check supportsCopyMem(ColorValue)
+      check supportsCopyMem(Style)
