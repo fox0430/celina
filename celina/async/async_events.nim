@@ -125,12 +125,11 @@ template mouseSGRFrom(nextByte: untyped): Event =
     else:
       Event(kind: Unknown)
 
-template pasteFrom(reader: AsyncInputReader, readMore: untyped): string =
-  ## Bracketed paste content up to the end sequence ESC[201~, without it.
-  ## `readMore` is a `bool` expression that reads more input into `reader`,
-  ## false once the input stops.
+template pasteInto(reader: AsyncInputReader, text: untyped, readMore: untyped) =
+  ## Append bracketed paste content up to the end sequence ESC[201~, without
+  ## it, to the string `text`. `readMore` is a `bool` expression that reads
+  ## more input into `reader`, false once the input stops.
   block:
-    var text = ""
     var state = PesNone
     var pending = ""
     try:
@@ -140,7 +139,6 @@ template pasteFrom(reader: AsyncInputReader, readMore: untyped): string =
           break
     finally:
       reader.trimBuffer()
-    text
 
 proc parseMouseEventX10(reader: AsyncInputReader): Future[Event] {.async.} =
   ## Parse X10 mouse format: ESC[Mbxy
@@ -246,13 +244,9 @@ proc readPasteMore(reader: AsyncInputReader): bool =
       return false
     discard reader.hasDataAvailable(left)
 
-proc readPasteContentAsync(reader: AsyncInputReader): Future[string] {.async.} =
-  ## Read all content until paste end sequence ESC[201~ (async mode).
-  return pasteFrom(reader, await reader.readPasteMoreAsync())
-
 proc readPasteContent(reader: AsyncInputReader): string =
-  ## Blocking `readPasteContentAsync`.
-  pasteFrom(reader, reader.readPasteMore())
+  ## Read all content until paste end sequence ESC[201~.
+  reader.pasteInto(result, reader.readPasteMore())
 
 proc leadByteEvent(ch: char): Option[Event] =
   ## The event the first byte of an event makes on its own: Ctrl+C (`Quit`), a
@@ -304,14 +298,20 @@ proc readKeyAsync*(reader: AsyncInputReader): Future[Event] {.async.} =
       let hasMoreData = await reader.hasInputAsync(EscapeWaitMs)
       if not hasMoreData:
         return Event(kind: Key, key: KeyEvent(code: Escape, char: "\x1b"))
-      return parseEscapeSequenceUnified(
+      # The paste is read after the template, into `event`: a value made inside
+      # the template's nested case expressions or returned by a future is
+      # copied.
+      var event = parseEscapeSequenceUnified(
         await reader.readByteTupleAsync(),
-        await reader.readPasteContentAsync(),
+        "",
         await reader.parseMouseEventX10(),
         await reader.parseMouseEventSGR(),
         reader.unreadInput,
         await reader.readDrainByteAsync(),
       )
+      if event.kind == Paste:
+        reader.pasteInto(event.pastedText, await reader.readPasteMoreAsync())
+      return move(event)
 
     # Handle regular UTF-8 characters
     return reader.charEvent(await reader.readUtf8CharAsync(ch.byte))

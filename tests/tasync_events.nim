@@ -1075,7 +1075,7 @@ suite "Blocking key reading":
       "\x1b\x1b[A", "\x1b[99;5u", "\x1b[<0;11;6M", "\x1b[<0;11;6m", "\x1b[M +&",
       "\x1b[200~hi\x1b[201~", "\xC3\xA9", "\xC3(", "\xE3\x81\x82", "\x1b[12;40Rx",
       "\x1b[[q", "\x1b[", "\xE0\x80a", "\xE3\x81", "\x1b[200~a\x1b[Ab\x1b[201~c",
-      "\x1b[200~a\x1b[20",
+      "\x1b[200~a\x1b[20", "\x1b\x1b[200~hi\x1b[201~",
     ]:
       let events = eventsBothWays(input)
       check events.async.len > 0
