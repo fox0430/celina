@@ -134,6 +134,7 @@ const
   SequenceByteWaitMs* = 50
     ## how long a reader waits for the next byte of a sequence or character
   PasteByteWaitMs* = 1000 ## the same for the next byte of paste content
+  PasteReadBytes* = 65536 ## the most paste content one read takes
   MaxCsiBytes = 32 ## longer parameters are read, but ignored
   MaxCsiScanBytes* = 64
     ## A scan gives up here. At `SequenceByteWaitMs` a byte, this bounds how long

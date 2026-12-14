@@ -160,9 +160,22 @@ proc toEvent(data: mouse_logic.MouseEventData): Event =
 # bytes that follow within the same event.
 var pendingByte* {.threadvar.}: Option[byte]
 
-# Typeahead a cursor position query read past its reply. Every stdin byte read
-# takes it before the fd; `pendingByte` comes first, as it is always older.
+# Typeahead a cursor position query read past its reply, and the input a paste
+# read past its end. Every stdin byte read takes it before the fd;
+# `pendingByte` comes first, as it is always older. `queuedPos` is where the
+# unread part starts.
 var queuedInput {.threadvar.}: string
+var queuedPos {.threadvar.}: int
+
+proc hasQueuedInput(): bool {.inline.} =
+  queuedPos < queuedInput.len
+
+proc skipQueued(n: int) =
+  ## Mark `n` queued bytes read.
+  queuedPos += n
+  if queuedPos >= queuedInput.len:
+    queuedInput.setLen(0)
+    queuedPos = 0
 
 proc clearPendingByte*() =
   ## Drop any byte waiting to be re-injected as the next event's first byte,
@@ -170,10 +183,12 @@ proc clearPendingByte*() =
   ## bytes from leaking across mode transitions.
   pendingByte = none(byte)
   queuedInput = ""
+  queuedPos = 0
 
 proc unreadInput(bytes: string) =
   ## Put bytes read ahead within an event back in front of the queue.
-  queuedInput = bytes & queuedInput
+  queuedInput = bytes & queuedInput.substr(queuedPos)
+  queuedPos = 0
 
 # Tracks whether Terminal.enableRawMode has pinned stdin to O_NONBLOCK for the
 # lifetime of the current raw-mode session. When true, pollKey/readKeyInput
@@ -212,30 +227,37 @@ proc takeCloseNotice(): bool =
   ## `InputClosed` event.
   inputClosed.load and not inputCloseReported.exchange(true)
 
-proc readRawByte(
-    fd: cint
-): tuple[success: bool, ch: char, wouldBlock: bool, interrupted: bool] =
-  ## One `read(2)` of a byte from `fd`, latching `inputClosed` when it finds the
-  ## end. Reads the fd directly, not Nim's `stdin` File, so bytes left in the C
-  ## stdio buffer are not seen. Queued typeahead goes before stdin's fd.
-  if fd == STDIN_FILENO and queuedInput.len > 0:
-    let ch = queuedInput[0]
-    queuedInput = queuedInput[1 ..^ 1]
-    return (true, ch, false, false)
+proc readFd(
+    fd: cint, dest: pointer, size: int
+): tuple[count: int, wouldBlock: bool, interrupted: bool] =
+  ## One `read(2)` of up to `size` bytes from `fd`, latching `inputClosed` when
+  ## it finds the end; `count` is 0 when no byte came. Reads the fd directly,
+  ## not Nim's `stdin` File, so bytes left in the C stdio buffer are not seen.
   if inputClosed.load:
-    return (false, '\0', false, false)
-  var ch: char
-  let bytesRead = read(fd, addr ch, 1)
+    return (0, false, false)
+  let bytesRead = read(fd, dest, size)
   let wouldBlock = bytesRead == -1 and (errno == EAGAIN or errno == EWOULDBLOCK)
   let interrupted = bytesRead == -1 and errno == EINTR
   case classifyReadResult(bytesRead, fd)
   of roData:
-    (true, ch, false, false)
+    (bytesRead, false, false)
   of roNoData:
-    (false, '\0', wouldBlock, interrupted)
+    (0, wouldBlock, interrupted)
   of roClosed:
     inputClosed.store(true)
-    (false, '\0', false, false)
+    (0, false, false)
+
+proc readRawByte(
+    fd: cint
+): tuple[success: bool, ch: char, wouldBlock: bool, interrupted: bool] =
+  ## `readFd` of one byte. Queued typeahead goes before stdin's fd.
+  if fd == STDIN_FILENO and hasQueuedInput():
+    let ch = queuedInput[queuedPos]
+    skipQueued(1)
+    return (true, ch, false, false)
+  var ch: char
+  let r = readFd(fd, addr ch, 1)
+  (r.count > 0, ch, r.wouldBlock, r.interrupted)
 
 proc waitForStdin(timeoutUs: int): bool =
   ## Wait up to `timeoutUs` for stdin to become readable. A signal does not end
@@ -274,7 +296,7 @@ proc readNextByteBlocking(
 proc readDrainByteBlocking(): tuple[success: bool, ch: char] =
   ## Read a tail byte only if one is available; an ill-formed key must not
   ## wait for bytes that may never arrive.
-  if queuedInput.len == 0:
+  if not hasQueuedInput():
     var readSet: TFdSet
     FD_ZERO(readSet)
     FD_SET(STDIN_FILENO, readSet)
@@ -353,22 +375,47 @@ proc parseMouseEventSGR(): Event =
 
   return Event(kind: Unknown)
 
-# Bracketed paste content reader (blocking mode)
-# Uses the shared paste-end state machine from escape_sequence_logic.
+proc readPasteMore(chunk: var string, waitFirst: bool): int =
+  ## Read up to `chunk.len` bytes of paste content into `chunk`, waiting up to
+  ## `PasteByteWaitMs` like `readNextByteBlocking`; 0 once the input stops.
+  ## `waitFirst` waits before the read, so a blocking stdin cannot hold it.
+  if waitFirst and not waitForStdin(PasteByteWaitMs * 1000):
+    return 0
+  while true:
+    let r = readFd(STDIN_FILENO, addr chunk[0], chunk.len)
+    if r.wouldBlock:
+      if not waitForStdin(PasteByteWaitMs * 1000):
+        return 0
+    elif not r.interrupted:
+      return r.count
 
-proc readPasteContentBlocking(): string =
-  ## Read all content until paste end sequence ESC[201~ (blocking mode).
-  ## Returns the pasted text without the end sequence.
-  result = ""
+proc readPasteContent(waitFirst: bool): string =
+  ## Read all content until paste end sequence ESC[201~, without it. The bytes
+  ## read past the end are queued for the next event.
   var state = PesNone
   var pending = ""
+  if hasQueuedInput():
+    let used = feedPasteEnd(
+      state, pending, queuedInput.toOpenArray(queuedPos, queuedInput.high), result
+    )
+    if used >= 0:
+      skipQueued(used)
+      return
+    skipQueued(queuedInput.len - queuedPos)
+  var chunk =
+    when declared(newStringUninit):
+      newStringUninit(PasteReadBytes)
+    else:
+      newString(PasteReadBytes)
   while true:
-    let r = readNextByteBlocking(PasteByteWaitMs * 1000)
-    if not r.success:
-      # On read failure, flush any buffered partial-match bytes and return.
+    let n = readPasteMore(chunk, waitFirst)
+    if n == 0:
       result.add(pending)
       return
-    if stepPasteEnd(state, pending, r.ch, result):
+    let used = feedPasteEnd(state, pending, chunk.toOpenArray(0, n - 1), result)
+    if used >= 0:
+      if used < n:
+        unreadInput(chunk[used ..< n])
       return
 
 proc withAlt(key: KeyEvent, alt: bool): KeyEvent {.inline.} =
@@ -616,7 +663,8 @@ proc readKey*(): Event =
   ## cooked-mode Ctrl-D) also returns `Unknown` and does not end the input.
   ##
   ## Reads fd 0 directly: bytes Nim's `stdin` File has already buffered are not
-  ## seen, so do not mix the two.
+  ## seen, so do not mix the two. Keys read past a paste stay queued in this
+  ## thread, where only `hasInput` and `pollEvents` see them.
   let readResult = readByteBlocking()
   if not readResult.success:
     if takeCloseNotice():
@@ -647,7 +695,7 @@ proc readKey*(): Event =
   if ch == '\x1b':
     return parseEscapeSequenceUnified(
       readNextByteBlocking(),
-      readPasteContentBlocking(),
+      readPasteContent(waitFirst = false),
       parseMouseEventX10(),
       parseMouseEventSGR(),
       unreadInput,
@@ -716,7 +764,7 @@ proc readByteWithTimeoutNonBlocking(
   ## bytes through this, so a byte split across packets (slow SSH/tmux) is still picked
   ## up rather than misread as a timeout. A buffered `pendingByte` or queued
   ## typeahead skips the wait.
-  if pendingByte.isSome or queuedInput.len > 0:
+  if pendingByte.isSome or hasQueuedInput():
     return readByteNonBlocking(STDIN_FILENO)
 
   if waitForStdin(timeoutUs):
@@ -802,26 +850,6 @@ proc parseMouseEventSGRNonBlocking(): Event =
 
   return Event(kind: Unknown)
 
-# Bracketed paste content reader (non-blocking mode)
-# Shares the paste-end state machine with the blocking version; differs only in
-# the byte source (readByteWithTimeoutNonBlocking, 1s per byte).
-
-proc readPasteContentNonBlocking(): string =
-  ## Read paste content until ESC[201~, awaiting each byte with a 1s timeout.
-  ## Returns whatever has been buffered if the timeout fires.
-  result = ""
-  var state = PesNone
-  var pending = ""
-
-  while true:
-    let r = readByteWithTimeoutNonBlocking(PasteByteWaitMs * 1000)
-    if not r.success:
-      result.add(pending) # timeout/error: flush what we have
-      return
-
-    if stepPasteEnd(state, pending, r.ch, result):
-      return
-
 # Non-blocking event reading
 proc readKeyInput*(): Option[Event] =
   ## Read a single key input event (non-blocking)
@@ -830,6 +858,8 @@ proc readKeyInput*(): Option[Event] =
   ## Inside an active raw-mode session `stdinNonBlockingPinned` is true and
   ## the entire fcntl(2) toggle is skipped. Standalone callers still get the
   ## legacy auto-toggle behavior.
+  ##
+  ## As with `readKey`, keys read past a paste stay queued in this thread.
   let pinned = stdinNonBlockingPinned
   var flags: FdFlags
   var needRestore = false
@@ -886,7 +916,7 @@ proc readKeyInput*(): Option[Event] =
     return some(
       parseEscapeSequenceUnified(
         nextEscByte(),
-        readPasteContentNonBlocking(),
+        readPasteContent(waitFirst = true),
         parseMouseEventX10NonBlocking(),
         parseMouseEventSGRNonBlocking(),
         unreadInput,
@@ -944,7 +974,7 @@ proc hasInput*(): bool =
   # emit; select() can't see it because it never reached the fd. Report it as
   # available so the byte isn't stranded until fresh fd input arrives. Queued
   # typeahead has already left the fd too.
-  if pendingByte.isSome or queuedInput.len > 0:
+  if pendingByte.isSome or hasQueuedInput():
     return true
   if inputClosed.load:
     return not inputCloseReported.load
@@ -986,7 +1016,7 @@ proc pollEvents*(timeoutMs: int): bool =
   # A stashed UTF-8 resync byte already constitutes an available event; return
   # immediately rather than sleeping out the timeout while it sits invisible to
   # select(). So does queued typeahead.
-  if pendingByte.isSome or queuedInput.len > 0:
+  if pendingByte.isSome or hasQueuedInput():
     return true
   if inputClosed.load:
     if not inputCloseReported.load:

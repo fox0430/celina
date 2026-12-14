@@ -3369,3 +3369,78 @@ suite "Events Module Tests":
         discard close(master)
         check answer == some(pos(6, 2))
         check sent == "\x1b[6n"
+
+  suite "Bracketed paste":
+    proc writeAll(fd: cint, s: string) =
+      var off = 0
+      while off < s.len:
+        let n = posix.write(fd, unsafeAddr s[off], s.len - off)
+        if n > 0:
+          off += n
+        elif errno != EINTR:
+          return
+
+    proc splitWriter(args: tuple[wfd: cint, head, tail: string]) {.thread.} =
+      writeAll(args.wfd, args.head)
+      discard usleep(Useconds(5_000))
+      writeAll(args.wfd, args.tail)
+
+    let text = "x\x1b[A".repeat(20_000)
+
+    proc pasteThenKey(read: proc(): Event): tuple[paste, next: Event] =
+      ## A paste longer than one read, with its end split off by the link.
+      let originalPin = isStdinNonBlockingPinned()
+      let p = redirectStdinFromPipe()
+      require p.saved != -1
+      var writer: Thread[tuple[wfd: cint, head, tail: string]]
+      createThread(writer, splitWriter, (p.wfd, "\x1b[200~" & text & "\x1b[20", "1~z"))
+      try:
+        setStdinNonBlockingPinned(false)
+        clearPendingByte()
+        require pollEvents(5000)
+        result.paste = read()
+        require pollEvents(1000)
+        result.next = read()
+      finally:
+        # Drain what a failed read left so the writer can finish.
+        discard fcntl(p.rfd, F_SETFL, fcntl(p.rfd, F_GETFL) or O_NONBLOCK)
+        var sink: array[4096, char]
+        while writer.running:
+          discard posix.read(p.rfd, addr sink[0], sink.len)
+        joinThread(writer)
+        clearPendingByte()
+        setStdinNonBlockingPinned(originalPin)
+        restoreStdin(p)
+
+    proc inputEvent(): Event =
+      readKeyInput().get(Event(kind: Unknown))
+
+    test "readKey and readKeyInput read a long paste and the key after it":
+      for read in [readKey, inputEvent]:
+        let (paste, next) = pasteThenKey(read)
+        require paste.kind == Paste
+        check paste.pastedText == text
+        require next.kind == EventKind.Key
+        check next.key.char == "z"
+
+    test "a paste reads queued typeahead and leaves the rest queued":
+      let p = redirectStdinFromPipe()
+      if p.saved != -1:
+        try:
+          clearPendingByte()
+          feedPipe(p, "\x1b[200~ab\x1b[201~c\x1b[200~de\x1b[20\x1b[1;1R")
+          check readCursorReply(1000).isSome
+          feedPipe(p, "1~f")
+          let first = readKey()
+          check first.kind == Paste
+          check first.pastedText == "ab"
+          check readKey().key.char == "c"
+          let second = readKey()
+          check second.kind == Paste
+          check second.pastedText == "de"
+          require hasInput()
+          check readKey().key.char == "f"
+          check not hasInput()
+        finally:
+          clearPendingByte()
+          restoreStdin(p)
