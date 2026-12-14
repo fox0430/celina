@@ -13,7 +13,8 @@ import async_backend
 from ../core/output_stream import writeStream, writeStreamLocked, flushStdio
 from ../core/terminal_common import
   ReadOutcome, classifyReadResult, canQueryCursor, CursorPositionQuerySeq
-from ../core/escape_sequence_logic import extractCursorReply
+from ../core/escape_sequence_logic import
+  extractCursorReply, PasteEndState, feedPasteEnd
 from ../core/geometry import Position, pos
 
 type
@@ -24,6 +25,7 @@ type
     selector: Selector[int]
     stdinFd: int
     buffer: string
+    bufPos: int ## Where the unread part of `buffer` starts.
     pendingByte: Option[byte]
       ## One-byte pushback slot for a UTF-8 resync byte (Unicode §3.9). Set
       ## by `readKeyAsync` after an `assembleUtf8Char` failure; consumed by
@@ -113,26 +115,32 @@ proc hasDataAvailable*(reader: AsyncInputReader, timeoutMs: int = 0): bool =
     except OSError:
       return false
 
+proc readInto(reader: AsyncInputReader, dest: pointer, maxBytes: int): int =
+  ## Read up to `maxBytes` into `dest` non-blocking; how many came. Marks the
+  ## reader closed when the read finds stdin gone.
+  if reader.closed or maxBytes <= 0:
+    return 0
+  try:
+    let bytesRead = posix.read(reader.stdinFd.cint, dest, maxBytes)
+    case classifyReadResult(bytesRead, reader.stdinFd.cint)
+    of roData:
+      result = bytesRead
+    of roNoData:
+      result = 0
+    of roClosed:
+      reader.closed = true
+      result = 0
+  except CatchableError:
+    result = 0
+
 proc readNonBlocking*(reader: AsyncInputReader): string =
   ## Read available data non-blocking. Marks the reader closed when the read
   ## finds stdin gone.
-  if reader.closed:
-    return ""
-  try:
-    var buffer: array[256, char]
-    let bytesRead = posix.read(reader.stdinFd.cint, addr buffer[0], buffer.len.cint)
-
-    case classifyReadResult(bytesRead, reader.stdinFd.cint)
-    of roData:
-      result = newString(bytesRead)
-      copyMem(addr result[0], addr buffer[0], bytesRead)
-    of roNoData:
-      result = ""
-    of roClosed:
-      reader.closed = true
-      result = ""
-  except CatchableError:
-    result = ""
+  var buffer: array[256, char]
+  let bytesRead = reader.readInto(addr buffer[0], buffer.len)
+  result = newString(bytesRead)
+  if bytesRead > 0:
+    copyMem(addr result[0], addr buffer[0], bytesRead)
 
 proc isClosed*(reader: AsyncInputReader): bool =
   ## Whether stdin has ended for `reader` (see `EventKind.InputClosed`). Once
@@ -147,6 +155,69 @@ proc takeCloseNotice*(reader: AsyncInputReader): bool =
   reader.closeReported = true
   true
 
+proc dropBuffer(reader: AsyncInputReader) {.inline.} =
+  reader.buffer.setLen(0)
+  reader.bufPos = 0
+
+proc trimBuffer*(reader: AsyncInputReader) =
+  ## Let go of the room a paste read took; the unread bytes stay.
+  if reader.isNil:
+    return
+  reader.buffer =
+    if reader.bufPos == reader.buffer.len:
+      ""
+    else:
+      reader.buffer[reader.bufPos ..^ 1]
+  reader.bufPos = 0
+
+proc takeBuffered(reader: AsyncInputReader): string =
+  ## The unread part of the buffer, which is left empty.
+  if reader.bufPos == 0:
+    result = move reader.buffer
+  else:
+    result = reader.buffer[reader.bufPos ..^ 1]
+  reader.dropBuffer()
+
+proc readMoreInput*(reader: AsyncInputReader, maxBytes: int): int =
+  ## Read what stdin has now, up to `maxBytes`, onto the end of the buffer; how
+  ## many bytes came.
+  if reader.isNil or maxBytes <= 0 or not reader.hasDataAvailable(0):
+    return 0
+  if reader.bufPos == reader.buffer.len:
+    reader.dropBuffer()
+  let start = reader.buffer.len
+  when compiles(reader.buffer.setLenUninit(0)):
+    reader.buffer.setLenUninit(start + maxBytes)
+  else:
+    reader.buffer.setLen(start + maxBytes)
+  result = reader.readInto(addr reader.buffer[start], maxBytes)
+  reader.buffer.setLen(start + result)
+
+proc feedPasteBuffered*(
+    reader: AsyncInputReader,
+    state: var PasteEndState,
+    pending: var string,
+    text: var string,
+): bool =
+  ## Feed the input already taken from stdin to `feedPasteEnd`. True once the
+  ## end sequence ESC[201~ is found; the bytes after it stay unread.
+  if reader.isNil:
+    return false
+  if reader.pendingByte.isSome:
+    let b = [char(reader.pendingByte.get)]
+    reader.pendingByte = none(byte)
+    if feedPasteEnd(state, pending, b, text) >= 0:
+      return true
+  if reader.bufPos < reader.buffer.len:
+    let used = feedPasteEnd(
+      state, pending, reader.buffer.toOpenArray(reader.bufPos, reader.buffer.high), text
+    )
+    if used >= 0:
+      reader.bufPos += used
+      return true
+    reader.dropBuffer()
+  false
+
 proc readCharNonBlocking*(reader: AsyncInputReader): Option[char] =
   ## Read a single byte non-blocking, or `none` if there is none yet. 0x00 is a
   ## real byte (Ctrl+Space).
@@ -158,19 +229,19 @@ proc readCharNonBlocking*(reader: AsyncInputReader): Option[char] =
     reader.pendingByte = none(byte)
     return some(char(b))
 
-  if reader.buffer.len == 0 and reader.hasDataAvailable(0):
-    reader.buffer.add(reader.readNonBlocking())
+  if reader.bufPos == reader.buffer.len:
+    discard reader.readMoreInput(256)
 
-  if reader.buffer.len > 0:
-    result = some(reader.buffer[0])
-    reader.buffer = reader.buffer[1 ..^ 1]
+  if reader.bufPos < reader.buffer.len:
+    result = some(reader.buffer[reader.bufPos])
+    inc reader.bufPos
 
 proc hasPendingInput*(reader: AsyncInputReader): bool =
   ## Whether input already taken from stdin is waiting: a stashed UTF-8 resync
   ## byte (Unicode §3.9), buffered bytes or the close notice. None of them
   ## reaches the fd, so a poller must check this before it polls.
   not reader.isNil and (
-    reader.pendingByte.isSome or reader.buffer.len > 0 or
+    reader.pendingByte.isSome or reader.bufPos < reader.buffer.len or
     (reader.closed and not reader.closeReported)
   )
 
@@ -246,9 +317,7 @@ proc readStdinAsync*(
   if reader.pendingByte.isSome:
     prefix.add(char(reader.pendingByte.get))
     reader.pendingByte = none(byte)
-  if reader.buffer.len > 0:
-    prefix.add(reader.buffer)
-    reader.buffer = ""
+  prefix.add(reader.takeBuffered())
 
   let data =
     if reader.hasDataAvailable(timeoutMs):
@@ -470,7 +539,7 @@ proc writeOrRaiseBlocking*(data: string) =
 proc clearBuffer*(reader: AsyncInputReader) =
   ## Clear the input buffer
   if not reader.isNil:
-    reader.buffer = ""
+    reader.dropBuffer()
     reader.pendingByte = none(byte)
 
 proc setPendingByteAsync*(reader: AsyncInputReader, b: byte) =
@@ -482,8 +551,14 @@ proc setPendingByteAsync*(reader: AsyncInputReader, b: byte) =
 
 proc unreadInput*(reader: AsyncInputReader, bytes: string) =
   ## Put bytes read ahead within an event back in front of the buffer.
-  if not reader.isNil:
-    reader.buffer = bytes & reader.buffer
+  if reader.isNil or bytes.len == 0:
+    return
+  if bytes.len <= reader.bufPos:
+    reader.bufPos -= bytes.len
+    copyMem(addr reader.buffer[reader.bufPos], unsafeAddr bytes[0], bytes.len)
+  else:
+    reader.buffer = bytes & reader.buffer[reader.bufPos ..^ 1]
+    reader.bufPos = 0
 
 proc clearPendingByteAsync*(reader: AsyncInputReader) =
   ## Drop any byte waiting to be re-injected. Call from raw-mode toggles
@@ -497,7 +572,7 @@ proc bufferStats*(reader: AsyncInputReader): tuple[size: int, available: bool] =
     return (0, false)
 
   let available = reader.hasPendingInput() or reader.hasDataAvailable(0)
-  return (reader.buffer.len, available)
+  return (reader.buffer.len - reader.bufPos, available)
 
 # Cursor position query
 
@@ -533,7 +608,8 @@ proc queryCursorPositionAsync*(
     reader: AsyncInputReader, timeoutMs: int
 ): Future[Option[Position]] {.async.} =
   ## Async `queryCursorPosition`: same contract, reading through `reader`.
-  ## Keys typed while waiting stay in `reader`'s buffer.
+  ## Keys typed while waiting stay in `reader`'s buffer. No other task may
+  ## read from `reader` meanwhile.
   if not reader.isLive() or reader.closed or not canQueryCursor():
     return none(Position)
   var written = 0

@@ -416,6 +416,35 @@ proc stepPasteEnd*(
       state = PesNone
   return false
 
+proc feedPasteEnd*(
+    state: var PasteEndState,
+    pending: var string,
+    chunk: openArray[char],
+    output: var string,
+): int =
+  ## `stepPasteEnd` over `chunk`. Returns how many bytes of `chunk` the end
+  ## sequence ESC[201~ ends at, or -1 if `chunk` runs out first.
+  var i = 0
+  while i < chunk.len:
+    if state == PesNone:
+      var stop = i
+      while stop < chunk.len and chunk[stop] != '\x1b':
+        inc stop
+      if stop > i:
+        let start = output.len
+        when compiles(output.setLenUninit(0)):
+          output.setLenUninit(start + stop - i)
+        else:
+          output.setLen(start + stop - i)
+        copyMem(addr output[start], unsafeAddr chunk[i], stop - i)
+      if stop == chunk.len:
+        return -1
+      i = stop
+    if stepPasteEnd(state, pending, chunk[i], output):
+      return i + 1
+    inc i
+  -1
+
 # Cursor position report (I/O independent)
 
 const MaxCursorReplyDigits = 5

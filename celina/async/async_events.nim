@@ -15,6 +15,7 @@ import
 const
   ByteWaitSliceMs = 2
   EscapeWaitMs = 20 ## How long a lone ESC waits to be a sequence start.
+  PasteReadBytes = 65536 ## The most paste content one read takes.
 
 type
   AsyncEventError* = object of CatchableError
@@ -124,19 +125,21 @@ template mouseSGRFrom(nextByte: untyped): Event =
     else:
       Event(kind: Unknown)
 
-template pasteFrom(nextByte: untyped): string =
+template pasteFrom(reader: AsyncInputReader, readMore: untyped): string =
   ## Bracketed paste content up to the end sequence ESC[201~, without it.
+  ## `readMore` is a `bool` expression that reads more input into `reader`,
+  ## false once the input stops.
   block:
     var text = ""
     var state = PesNone
     var pending = ""
-    while true:
-      let next = nextByte
-      if next.isNone:
-        text.add(pending)
-        break
-      if stepPasteEnd(state, pending, next.get, text):
-        break
+    try:
+      while not reader.feedPasteBuffered(state, pending, text):
+        if not readMore:
+          text.add(pending)
+          break
+    finally:
+      reader.trimBuffer()
     text
 
 proc parseMouseEventX10(reader: AsyncInputReader): Future[Event] {.async.} =
@@ -223,19 +226,33 @@ proc readDrainByte(reader: AsyncInputReader): tuple[success: bool, ch: char] =
   let next = reader.readCharNonBlocking()
   (success: next.isSome, ch: next.get('\0'))
 
-proc readPasteByteAsync(reader: AsyncInputReader): Future[Option[char]] {.async.} =
-  ## The next byte of paste content, waiting up to `PasteByteWaitMs`.
+proc readPasteMoreAsync(reader: AsyncInputReader): Future[bool] {.async.} =
+  ## Read more paste content, waiting up to `PasteByteWaitMs`; false if none
+  ## came.
   if not (await reader.hasInputAsync(PasteByteWaitMs)):
-    return none(char)
-  return await reader.readCharAsync()
+    return false
+  return reader.readMoreInput(PasteReadBytes) > 0
+
+proc readPasteMore(reader: AsyncInputReader): bool =
+  ## Blocking `readPasteMoreAsync`.
+  let deadline = getMonoTime() + initDuration(milliseconds = PasteByteWaitMs)
+  while true:
+    if reader.readMoreInput(PasteReadBytes) > 0:
+      return true
+    if reader.isClosed:
+      return false
+    let left = ceilMs(deadline - getMonoTime())
+    if left <= 0:
+      return false
+    discard reader.hasDataAvailable(left)
 
 proc readPasteContentAsync(reader: AsyncInputReader): Future[string] {.async.} =
   ## Read all content until paste end sequence ESC[201~ (async mode).
-  return pasteFrom(await reader.readPasteByteAsync())
+  return pasteFrom(reader, await reader.readPasteMoreAsync())
 
 proc readPasteContent(reader: AsyncInputReader): string =
   ## Blocking `readPasteContentAsync`.
-  pasteFrom(reader.readNextByte(PasteByteWaitMs))
+  pasteFrom(reader, reader.readPasteMore())
 
 proc leadByteEvent(ch: char): Option[Event] =
   ## The event the first byte of an event makes on its own: Ctrl+C (`Quit`), a

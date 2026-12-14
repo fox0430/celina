@@ -500,6 +500,25 @@ suite "Async Input Functions":
 
     withStdinInput("\0", read)
 
+  test "unreadInput puts bytes back before the unread rest":
+    proc read() =
+      let reader = newAsyncInputReader()
+      try:
+        check reader.readCharNonBlocking() == some('a')
+        check reader.readCharNonBlocking() == some('b')
+        reader.unreadInput("B")
+        check reader.bufferStats().size == 3
+        reader.unreadInput("xyz")
+        var got = ""
+        while (let c = reader.readCharNonBlocking(); c.isSome):
+          got.add(c.get)
+        check got == "xyzBcd"
+        check reader.bufferStats().size == 0
+      finally:
+        reader.closeAsyncInputReader()
+
+    withStdinInput("abcd", read)
+
   test "hasInputAsync reports a stashed pending byte":
     let reader = newAsyncInputReader()
     # try/finally so a failed check still closes the reader; otherwise the

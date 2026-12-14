@@ -7,9 +7,10 @@ import ../celina/async/[async_backend, async_io]
 import ../celina/async/async_events {.all.}
 
 when hasAsyncSupport:
-  import std/[options, times]
+  import std/[options, strutils, times]
   from std/posix import
-    dup, dup2, pipe, close, write, isatty, usleep, Useconds, STDIN_FILENO
+    dup, dup2, pipe, close, write, isatty, usleep, Useconds, STDIN_FILENO, fcntl,
+    F_GETFL, F_SETFL, O_NONBLOCK, errno
   import ./stdout_capture
 
   # --- Test helpers: drive the async byte readers from a controlled pipe.
@@ -1073,7 +1074,8 @@ suite "Blocking key reading":
       "a", "\x03", "\x00a", "\x1b", "\x1b[A", "\x1b[1;5A", "\x1bOA", "\x1b[[A",
       "\x1b\x1b[A", "\x1b[99;5u", "\x1b[<0;11;6M", "\x1b[<0;11;6m", "\x1b[M +&",
       "\x1b[200~hi\x1b[201~", "\xC3\xA9", "\xC3(", "\xE3\x81\x82", "\x1b[12;40Rx",
-      "\x1b[[q", "\x1b[", "\xE0\x80a", "\xE3\x81",
+      "\x1b[[q", "\x1b[", "\xE0\x80a", "\xE3\x81", "\x1b[200~a\x1b[Ab\x1b[201~c",
+      "\x1b[200~a\x1b[20",
     ]:
       let events = eventsBothWays(input)
       check events.async.len > 0
@@ -1141,3 +1143,58 @@ suite "Blocking key reading":
         reader.closeAsyncInputReader()
 
     withEndedStdin("a", read)
+
+suite "Bracketed paste":
+  proc writeAll(fd: cint, s: string) =
+    var off = 0
+    while off < s.len:
+      let n = posix.write(fd, unsafeAddr s[off], s.len - off)
+      if n > 0:
+        off += n
+      elif errno != posix.EINTR:
+        return
+
+  proc splitWriter(args: tuple[wfd: cint, head, tail: string]) {.thread.} =
+    writeAll(args.wfd, args.head)
+    discard usleep(Useconds(5_000))
+    writeAll(args.wfd, args.tail)
+
+  let text = "x\x1b[A".repeat(20_000)
+
+  proc pasteThenKey(blocking: bool): tuple[paste, next: Event] =
+    ## A paste longer than one read, with its end split off by the link.
+    let p = redirectStdinFromPipe()
+    require p.saved != -1
+    let reader = newAsyncInputReader()
+    var writer: Thread[tuple[wfd: cint, head, tail: string]]
+    createThread(writer, splitWriter, (p.wfd, "\x1b[200~" & text & "\x1b[20", "1~z"))
+    try:
+      require reader.hasInput(5000)
+      if blocking:
+        result.paste = reader.readKey()
+        result.next = reader.readKey()
+      else:
+        result.paste = waitFor reader.readKeyAsync()
+        result.next = waitFor reader.readKeyAsync()
+    finally:
+      # Drain what a failed read left so the writer can finish.
+      discard fcntl(p.rfd, F_SETFL, fcntl(p.rfd, F_GETFL) or O_NONBLOCK)
+      var sink: array[4096, char]
+      while writer.running:
+        discard posix.read(p.rfd, addr sink[0], sink.len)
+      joinThread(writer)
+      reader.closeAsyncInputReader()
+      restoreStdin(p)
+
+  template checkPasteThenKey(blocking: bool) =
+    let (paste, next) = pasteThenKey(blocking)
+    require paste.kind == Paste
+    check paste.pastedText == text
+    require next.kind == EventKind.Key
+    check next.key.char == "z"
+
+  test "readKeyAsync reads a long paste and the key after it":
+    checkPasteThenKey(false)
+
+  test "readKey reads a long paste and the key after it":
+    checkPasteThenKey(true)
