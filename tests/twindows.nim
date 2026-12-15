@@ -1761,6 +1761,40 @@ suite "Window State Edge Cases":
       window.contentArea.width == 0
       window.contentArea.height == 0
 
+  test "Creating a borderless window clamps a negative size":
+    let window = newWindow(rect(0, 0, -1, 10), "Test", none(WindowBorder))
+
+    check window.contentArea == rect(0, 0, 0, 10)
+    check window.buffer.area == rect(0, 0, 0, 10)
+
+  test "Resize and maximize clamp a negative size on a borderless window":
+    let window = newWindow(rect(0, 0, 10, 10), "Test", none(WindowBorder))
+
+    window.resize(size(-1, 10))
+    check window.contentArea == rect(0, 0, 0, 10)
+    check window.buffer.area == rect(0, 0, 0, 10)
+
+    window.maximize(rect(0, 0, 80, -1))
+    check window.contentArea == rect(0, 0, 80, 0)
+    check window.buffer.area == rect(0, 0, 80, 0)
+
+    window.maximize(rect(0, 0, 80, 24))
+    check window.contentArea == rect(0, 0, 80, 24)
+    check window.buffer.area == rect(0, 0, 80, 24)
+
+  test "Rendering a window with an empty or negative size draws nothing":
+    for area in [
+      rect(2, 2, -1, 3), rect(2, 2, 0, 3), rect(2, 2, 8, -1), rect(2, 2, 8, 0)
+    ]:
+      for border in [none(WindowBorder), some(defaultBorder())]:
+        let wm = newWindowManager()
+        discard wm.addWindow(newWindow(area, "Test", border))
+        var dest = newBuffer(12, 6)
+        let before = dest
+
+        wm.render(dest)
+        check dest == before
+
   test "Border changes update content area correctly":
     let window = newWindow(rect(10, 10, 50, 30), "Test", none(WindowBorder))
 

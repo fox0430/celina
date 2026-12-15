@@ -166,6 +166,25 @@ proc defaultBorder*(): WindowBorder =
 
 # Window creation and management
 
+proc calculateContentArea(window: Window): Rect =
+  ## Calculate the content area based on window area and border
+  var left, right, top, bottom = 0
+  if window.border.isSome():
+    let border = window.border.get()
+    left = ord(border.left)
+    right = ord(border.right)
+    top = ord(border.top)
+    bottom = ord(border.bottom)
+
+  # Clamp to 0, never 1: an undersized window gets an empty content area
+  # instead of one cell laid over the border.
+  rect(
+    window.area.x + left,
+    window.area.y + top,
+    max(0, window.area.width - left - right),
+    max(0, window.area.height - top - bottom),
+  )
+
 proc newWindow*(
     area: Rect,
     title: string = "",
@@ -196,48 +215,12 @@ proc newWindow*(
   )
 
   # Calculate content area (excluding borders)
-  result.contentArea = area
-  if border.isSome():
-    let b = border.get()
-    # Clamp to 0, never 1: when the window is too small to hold both borders
-    # and any content, the content area collapses to an empty rect rather than
-    # a 1-cell strip that would overlap (and be drawn over) the border itself.
-    let leftMargin = if b.left: 1 else: 0
-    let rightMargin = if b.right: 1 else: 0
-    let topMargin = if b.top: 1 else: 0
-    let bottomMargin = if b.bottom: 1 else: 0
-
-    result.contentArea = rect(
-      area.x + leftMargin,
-      area.y + topMargin,
-      max(0, area.width - leftMargin - rightMargin),
-      max(0, area.height - topMargin - bottomMargin),
-    )
+  result.contentArea = result.calculateContentArea()
 
   # Create buffer for content area (always use (0,0) origin for window buffers)
   result.buffer = newBuffer(result.contentArea.width, result.contentArea.height)
   # Ensure buffer area starts at (0,0) - window buffers are always relative
   result.buffer.area = rect(0, 0, result.contentArea.width, result.contentArea.height)
-
-proc calculateContentArea(window: Window): Rect =
-  ## Calculate the content area based on window area and border
-  result = window.area
-  if window.border.isSome():
-    let border = window.border.get()
-    # Shrink by border thickness, clamping to 0 (not 1) so an undersized
-    # window yields an empty content area instead of one cell laid over the
-    # border. Mirrors the calculation in `newWindow`.
-    let leftMargin = if border.left: 1 else: 0
-    let rightMargin = if border.right: 1 else: 0
-    let topMargin = if border.top: 1 else: 0
-    let bottomMargin = if border.bottom: 1 else: 0
-
-    result = rect(
-      result.x + leftMargin,
-      result.y + topMargin,
-      max(0, result.width - leftMargin - rightMargin),
-      max(0, result.height - topMargin - bottomMargin),
-    )
 
 proc updateContentArea(window: Window) =
   ## Update the content area and resize buffer when window area changes
@@ -587,7 +570,7 @@ proc drawBorder(window: Window, destBuffer: var Buffer) =
   # truncate by display width — never by byte length — so a multibyte or
   # wide-character title is not split mid-codepoint (which would emit invalid
   # UTF-8) and never overflows the border.
-  if window.title.len > 0 and border.top:
+  if window.title.len > 0 and border.top and area.height > 0:
     let maxTitleLen = max(0, area.width - 4)
     if maxTitleLen > 0:
       let titleStart = area.x + 2
