@@ -1521,6 +1521,37 @@ suite "WindowManager Event System Tests":
     check not w2Called
     check w3Called
 
+  test "dispatchResize reaches a hidden maximized window":
+    let wm = newWindowManager()
+    let window = newWindow(rect(0, 0, 10, 10), "W1")
+    var calls = 0
+
+    window.setResizeHandler(
+      proc(w: Window, s: Size): bool =
+        inc calls
+        if w.state == wsMaximized:
+          w.maximize(rect(0, 0, s.width, s.height))
+        true
+    )
+    discard wm.addWindow(window)
+    window.maximize(rect(0, 0, 100, 40))
+    window.hide()
+
+    wm.dispatchResize(size(80, 24))
+    check calls == 1
+    check not window.visible
+
+    window.show()
+    check window.area == rect(0, 0, 80, 24)
+    check window.buffer.area.width == window.contentArea.width
+    check window.buffer.area.height == window.contentArea.height
+
+    # A minimized window is no longer maximized, so it is skipped.
+    window.minimize()
+    wm.dispatchResize(size(60, 20))
+    check calls == 1
+    check window.area == rect(0, 0, 80, 24)
+
   test "dispatchResize tolerates a handler that removes a window":
     let wm = newWindowManager()
     let w1 = newWindow(rect(0, 0, 10, 10), "W1")

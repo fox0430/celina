@@ -42,8 +42,8 @@ type
   WindowMouseHandler* = proc(window: Window, mouse: MouseEvent): EventResult
   WindowResizeHandler* = proc(window: Window, newSize: Size): bool
     ## Resize handlers retain `bool` return because resize is broadcast to
-    ## every visible window (see `dispatchResize`); consumption semantics
-    ## do not apply to a broadcast event.
+    ## every visible or maximized window (see `dispatchResize`); consumption
+    ## semantics do not apply to a broadcast event.
 
   Window* = ref object ## Represents a window within the terminal
     id*: WindowId
@@ -454,7 +454,8 @@ proc setMouseHandler*(
     )
 
 proc setResizeHandler*(window: Window, handler: WindowResizeHandler) =
-  ## Set resize handler for window
+  ## Set resize handler for window. It also runs while a maximized window is
+  ## hidden (see `dispatchResize`).
   window.resizeHandler = some(handler)
 
 proc clearEventHandlers*(window: Window) =
@@ -799,16 +800,22 @@ proc handleEvent*(wm: WindowManager, event: Event): EventResult =
   return erContinue
 
 proc dispatchResize*(wm: WindowManager, newSize: Size) =
-  ## Broadcast a resize event to every visible window's `resizeHandler`.
+  ## Broadcast a resize event to the `resizeHandler` of every visible window.
+  ##
+  ## A hidden maximized window is notified too, so its handler can keep it in
+  ## step with the screen until it is shown again. Check `visible` before
+  ## calling `show`, `restore` or `focusWindow` from a handler. Resizing also
+  ## resizes the window's buffer, so redraw the window after `show`.
   ##
   ## Intended to be called from the application tick after the terminal
   ## size change is detected. The return value of each handler is
   ## ignored because resize is a broadcast event, not a routed one.
   ##
   ## A handler may add or remove windows: the broadcast visits the windows
-  ## the manager owns when it starts, skipping any that are no longer owned
-  ## or visible when their turn comes. A window added during the broadcast
-  ## is not notified of this size; the handler that adds it should size it.
+  ## the manager owns when it starts, skipping any that are no longer owned,
+  ## or neither visible nor maximized, when their turn comes. A window added
+  ## during the broadcast is not notified of this size; the handler that adds
+  ## it should size it.
   ##
   ## Exceptions raised by a handler are swallowed so one window's
   ## failure does not block the others. We catch `Exception` (rather
@@ -824,7 +831,9 @@ proc dispatchResize*(wm: WindowManager, newSize: Size) =
   ## broadcast continues.
   let windows = wm.windows
   for window in windows:
-    if window.managerRef != wm or not window.visible:
+    if window.managerRef != wm:
+      continue
+    if not window.visible and window.state != wsMaximized:
       continue
     if window.resizeHandler.isSome():
       try:
