@@ -494,6 +494,19 @@ proc calculateSimpleDiff*(
         if oldCell != newCell:
           result.add((pos: pos(x, y), cell: newCell))
 
+proc addHyperlinkChange(dest: var string, link: string, current: var string) =
+  ## Switch the open OSC 8 link from `current` to the sanitized `link`.
+  # `current` is sanitized, so an equal `link` needs no sanitizing.
+  if link == current:
+    return
+  let safeLink = sanitizeHyperlink(link)
+  if safeLink != current:
+    if current.len > 0:
+      dest.add(Osc8Reset)
+    if safeLink.len > 0:
+      dest.add(makeHyperlinkStartSeq(safeLink))
+    current = safeLink
+
 proc buildDifferentialOutput*(
     oldBuffer, newBuffer: Buffer, originRow: int = 0
 ): string =
@@ -517,13 +530,7 @@ proc buildDifferentialOutput*(
       result.add(makeCursorPositionSeq(change.pos.x, originRow + change.pos.y))
 
       # Handle sanitized hyperlink change.
-      let safeLink = sanitizeHyperlink(change.cell.hyperlink)
-      if safeLink != currentHyperlink:
-        if currentHyperlink.len > 0:
-          result.add(Osc8Reset)
-        if safeLink.len > 0:
-          result.add(makeHyperlinkStartSeq(safeLink))
-        currentHyperlink = safeLink
+      result.addHyperlinkChange(change.cell.hyperlink, currentHyperlink)
 
       # Emit a style sequence only when the style differs from the one already
       # active; runs of same-styled cells then share a single SGR sequence.
@@ -567,13 +574,7 @@ proc buildDifferentialOutput*(
           lastCursorPos = (x, y)
 
         # Handle sanitized hyperlink change.
-        let safeLink = sanitizeHyperlink(newCell.hyperlink)
-        if safeLink != currentHyperlink:
-          if currentHyperlink.len > 0:
-            result.add(Osc8Reset)
-          if safeLink.len > 0:
-            result.add(makeHyperlinkStartSeq(safeLink))
-          currentHyperlink = safeLink
+        result.addHyperlinkChange(newCell.hyperlink, currentHyperlink)
 
         # Emit a style sequence only when the style changes. Adjacent changed
         # cells with the same style reuse the active SGR; carrying the style
@@ -644,13 +645,7 @@ proc buildFullRenderOutput*(
 
       # Update sanitized hyperlink if changed. Skipped cells are never
       # written, so a carried link/style does not reach them.
-      let safeLink = sanitizeHyperlink(cell.hyperlink)
-      if safeLink != lastHyperlink:
-        if lastHyperlink.len > 0:
-          result.add(Osc8Reset)
-        if safeLink.len > 0:
-          result.add(makeHyperlinkStartSeq(safeLink))
-        lastHyperlink = safeLink
+      result.addHyperlinkChange(cell.hyperlink, lastHyperlink)
 
       # Update style if changed
       if cell.style != lastStyle:
