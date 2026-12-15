@@ -55,6 +55,10 @@ type
     terminalActive: bool
       ## True from `runAsync`'s setup until its final restore. Unlike
       ## `state.running`, it also covers setup.
+    terminalLent: bool
+      ## Set from the start of `suspendAsync` to the end of `resumeAsync`,
+      ## even one that fails: the loop leaves the terminal to the other
+      ## program. Reset on each run.
     when hasChronos:
       runFuture: Future[void]
         ## Set on runAsync entry, cleared on exit. shutdownAsync targets
@@ -324,8 +328,11 @@ proc renderFrameAsync(app: AsyncApp) {.async.} =
 
 proc runFrameAsync(app: AsyncApp) {.async.} =
   ## One frame of the frame clock: the frame handler, then the frame if wanted.
+  ## Draws nothing while suspended.
   app.fpsMonitor.beginFrame()
   app.dispatchFrameAsync()
+  if app.terminalLent:
+    return
   if app.config.renderMode == rmContinuous or app.renderRequested():
     await app.renderFrameAsync()
 
@@ -341,8 +348,7 @@ proc renderNow*(app: AsyncApp): bool =
   ## suspended, while another writer holds stdout, or in the frame or render
   ## handler. A failed write is ignored as in the loop; a resize is left for the
   ## loop to report, so the frame keeps the size the app last saw.
-  if not app.state.running or app.terminal.isSuspended or isStdoutLocked() or
-      app.state.inFrame:
+  if not app.state.running or app.terminalLent or isStdoutLocked() or app.state.inFrame:
     return false
   if app.fpsMonitor.frameDue():
     app.fpsMonitor.beginFrame()
@@ -366,7 +372,9 @@ proc renderNow*(app: AsyncApp): bool =
   true
 
 proc drawLastFrameAsync(app: AsyncApp) {.async.} =
-  ## Async `App.drawLastFrame`.
+  ## Async `App.drawLastFrame`. Draws nothing while suspended.
+  if app.terminalLent:
+    return
   let (width, height, read) = getTerminalSizeFromSystem()
   let resized = read and app.state.resizeState.checkResize(width, height)
   if resized:
@@ -387,9 +395,23 @@ proc tickAsync(app: AsyncApp): Future[bool] {.async.} =
   ##
   ## See tick_common module for details on CPU efficiency and FPS control.
   ##
+  ## While suspended, another program owns the terminal, so only the tick and
+  ## frame handlers run, at the frame rate.
+  ##
   ## Returns:
   ##   true to continue running, false to exit the application loop
   try:
+    if app.terminalLent:
+      await sleepMs(clampTimeout(app.fpsMonitor.frameTimeLeft(), 1))
+      # Still called: one of them may be what resumes the app.
+      if (await app.dispatchTickAsync()) == trQuit:
+        return false
+      # No drawing even if resumed by now: the next tick checks the size first.
+      if app.fpsMonitor.frameDue():
+        app.fpsMonitor.beginFrame()
+        app.dispatchFrameAsync()
+      return not app.state.shouldQuit
+
     # Check for resize event by polling terminal size
     let currentSize = getTerminalSizeOrDefault()
     if app.state.resizeState.checkResize(currentSize.width, currentSize.height):
@@ -431,7 +453,8 @@ proc tickAsync(app: AsyncApp): Future[bool] {.async.} =
     if not eventsAvailable:
       eventsAvailable = await app.inputReader.pollEventsAsync(timeout)
 
-    if not eventsAvailable and hasTimeout:
+    # Another task, or a handler below, can suspend the app during this tick.
+    if not eventsAvailable and hasTimeout and not app.terminalLent:
       # Check if enough idle time has passed to fire timeout handler
       let elapsedAfterPoll =
         (getMonoTime() - app.timings.lastEventTime).inMilliseconds.int
@@ -443,10 +466,10 @@ proc tickAsync(app: AsyncApp): Future[bool] {.async.} =
         if timeoutResult == trQuit:
           return false
 
-    if eventsAvailable:
+    if eventsAvailable and not app.terminalLent:
       var eventCount = 0
 
-      while eventCount < maxEventsPerTick:
+      while eventCount < maxEventsPerTick and not app.terminalLent:
         var eventOpt: Option[Event]
         if app.typeahead.len > 0:
           eventOpt = some(app.typeahead.popFirst())
@@ -554,6 +577,7 @@ proc runAsyncInner(app: AsyncApp) {.async.} =
     installSignalHandlersIfRequested(app)
   try:
     app.terminalActive = true
+    app.terminalLent = false
     await app.setupAsync()
     app.state.running = true
 
@@ -931,13 +955,22 @@ proc suspendAsync*(app: AsyncApp) {.async.} =
   ## Use this to run shell commands or interact with the terminal normally.
   ## Call `resumeAsync()` to return to TUI mode.
   ##
+  ## Until then `runAsync` reads no input, reports no resize or timeout and
+  ## draws nothing. The tick and frame handlers still run, so resume from one of
+  ## them or from another task, not on a key.
+  ##
   ## Example:
   ## ```nim
   ## await app.suspendAsync()
   ## discard execShellCmd("vim myfile.txt")
   ## await app.resumeAsync()
   ## ```
-  await app.terminal.suspendAsync(app.inputReader)
+  # First, so a tick between the steps does not draw over them.
+  app.terminalLent = true
+  try:
+    await app.terminal.suspendAsync(app.inputReader)
+  finally:
+    app.terminalLent = app.terminal.isSuspended
 
 proc isSuspended*(app: AsyncApp): bool =
   ## Check if the application is currently suspended
@@ -954,7 +987,9 @@ proc resumeAsync*(app: AsyncApp) {.async.} =
   try:
     await app.terminal.resumeAsync(app.inputReader)
   finally:
+    # Otherwise a `suspendAsync` still in progress keeps it.
     if wasSuspended:
+      app.terminalLent = false
       # Returning from the suspended program counts as activity, like the
       # start of a run.
       app.timings.lastEventTime = getMonoTime()

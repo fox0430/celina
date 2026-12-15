@@ -846,6 +846,9 @@ proc cleanupAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.as
   ## steps with the emergency reset, then re-raises. A second cancel during
   ## that reset falls back to a blocking write (up to ~2s, bypassing the
   ## stdout lock), since the caller may exit before a background reset runs.
+
+  # A cleanup ends a suspend too: a later resume must not set the modes again.
+  terminal.suspendState.isSuspended = false
   when hasChronos:
     try:
       await cleanupStepsAsync(terminal, reader)

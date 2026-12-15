@@ -2074,6 +2074,318 @@ when hasAsyncSupport:
           check "formatting" in output
           check "saved" in output
 
+    suite "AsyncApp suspended loop":
+      privateAccess(AsyncApp)
+      privateAccess(AsyncTerminal)
+
+      type Seen = ref object
+        suspendOn: string ## The key whose handler suspends the app.
+        keys: string
+        resizes, timeouts, ticks, renders: int
+
+      proc watchedApp(seen: Seen): AsyncApp =
+        result =
+          newAsyncApp(AppConfig(alternateScreen: false, rawMode: false, targetFps: 60))
+        result.onEventAsync proc(
+            event: Event, app: AsyncApp
+        ): Future[EventResult] {.async.} =
+          if event.kind == Resize:
+            inc seen.resizes
+          elif event.kind == EventKind.Key:
+            seen.keys.add event.key.char
+            if event.key.char == seen.suspendOn:
+              await app.suspendAsync()
+          return erContinue
+        result.onTimeoutAsync proc(): Future[TickResult] {.async.} =
+          inc seen.timeouts
+          return trContinue
+        result.onTickAsync proc(): Future[TickResult] {.async.} =
+          inc seen.ticks
+          return trContinue
+        result.onRenderAsync proc(buffer: var Buffer) =
+          inc seen.renders
+
+      template withReader(app: AsyncApp, body: untyped) =
+        app.inputReader = newAsyncInputReader()
+        try:
+          let size = getTerminalSizeOrDefault()
+          app.state.resizeState = initResizeState(size.width, size.height)
+          body
+        finally:
+          app.inputReader.closeAsyncInputReader()
+          app.inputReader = nil
+
+      test "ticks leave the terminal alone until the app resumes":
+        let seen = Seen()
+        let app = watchedApp(seen)
+        app.setApplicationTimeout(100)
+        var whileSuspended: Seen
+        var output = "unset"
+        proc run() =
+          discard captureStdout(
+            proc() =
+              app.withReader:
+                waitFor app.suspendAsync()
+                app.state.resizeState = initResizeState(1, 1)
+                app.timings.lastEventTime =
+                  getMonoTime() - initDuration(milliseconds = 300)
+                output = captureStdout(
+                  proc() =
+                    for _ in 1 .. 3:
+                      check waitFor app.tickAsync()
+                )
+                whileSuspended = Seen()
+                whileSuspended[] = seen[]
+
+                waitFor app.resumeAsync()
+                check waitFor app.tickAsync()
+          )
+
+        withStdinInput("a", run)
+        check output == ""
+        check whileSuspended[] == Seen(ticks: 3)[]
+        # Nothing was lost: the key and the resize come after the resume.
+        check seen.keys == "a"
+        check seen.resizes == 1
+        check seen.timeouts == 0
+
+      test "a resume during a suspended tick reports the resize before drawing":
+        for viaFrame in [false, true]:
+          checkpoint "viaFrame: " & $viaFrame
+          let seen = Seen()
+          let app = watchedApp(seen)
+          var resizesAtRender = -1
+          app.onRenderAsync proc(buffer: var Buffer) =
+            if resizesAtRender < 0:
+              resizesAtRender = seen.resizes
+          if viaFrame:
+            app.onFrameAsync proc(area: Rect, app: AsyncApp) =
+              if app.isSuspended:
+                waitFor app.resumeAsync()
+          proc run() =
+            discard captureStdout(
+              proc() =
+                app.withReader:
+                  waitFor app.suspendAsync()
+                  app.state.resizeState = initResizeState(1, 1)
+                  let tick = app.tickAsync()
+                  if not viaFrame:
+                    waitFor app.resumeAsync()
+                  check waitFor tick
+                  for _ in 1 .. 5:
+                    check waitFor app.tickAsync()
+            )
+
+          withStdinInput("", run)
+          check not app.isSuspended
+          check resizesAtRender == 1
+
+      test "a suspend while the tick polls stops the rest of the tick":
+        for input in ["", "x"]:
+          checkpoint "input: " & input
+          let seen = Seen()
+          let app = watchedApp(seen)
+          app.setApplicationTimeout(100)
+          app.timings.lastEventTime = getMonoTime() - initDuration(milliseconds = 300)
+          proc run() =
+            discard captureStdout(
+              proc() =
+                app.withReader:
+                  # The poll yields to other tasks before it looks at stdin.
+                  let tick = app.tickAsync()
+                  waitFor app.suspendAsync()
+                  check waitFor tick
+            )
+
+          withStdinInput(input, run)
+          check seen[] == Seen(ticks: 1)[]
+
+      test "a resume during a suspend does not let the loop draw":
+        let seen = Seen()
+        let app = watchedApp(seen)
+        proc run() =
+          discard captureStdout(
+            proc() =
+              app.withReader:
+                let suspend = app.suspendAsync()
+                check not suspend.finished
+                waitFor app.resumeAsync()
+                waitFor suspend
+                check app.isSuspended
+                check waitFor app.tickAsync()
+          )
+
+        withStdinInput("a", run)
+        check seen[] == Seen(ticks: 1)[]
+
+      test "a handler that suspends keeps the later events for the resume":
+        let seen = Seen(suspendOn: "a")
+        let app = watchedApp(seen)
+        var keysWhileSuspended: string
+        var rendersWhileSuspended = -1
+        proc run() =
+          discard captureStdout(
+            proc() =
+              app.withReader:
+                check waitFor app.tickAsync()
+                check waitFor app.tickAsync()
+                keysWhileSuspended = seen.keys
+                rendersWhileSuspended = seen.renders
+                waitFor app.resumeAsync()
+                check waitFor app.tickAsync()
+          )
+
+        withStdinInput("ab", run)
+        check keysWhileSuspended == "a"
+        check rendersWhileSuspended == 0
+        check seen.keys == "ab"
+
+      test "the tick handler can resume or quit":
+        let app =
+          newAsyncApp(AppConfig(alternateScreen: false, rawMode: false, targetFps: 60))
+        var ticks = 0
+        var resumed = false
+        app.onTickAsync proc(app: AsyncApp): Future[TickResult] {.async.} =
+          inc ticks
+          case ticks
+          of 1, 3:
+            await app.suspendAsync()
+          of 2:
+            await app.resumeAsync()
+            resumed = not app.isSuspended
+          else:
+            app.quit()
+          return trContinue
+        proc run() =
+          discard captureStdout(
+            proc() =
+              waitFor app.runAsync()
+          )
+
+        withStdinInput("", run)
+        check resumed
+        check ticks == 4
+
+      test "the frame handler runs at the frame rate and can resume":
+        let app =
+          newAsyncApp(AppConfig(alternateScreen: false, rawMode: false, targetFps: 20))
+        var frames, ticks, renders = 0
+        var started, resumedAt: MonoTime
+        app.onRenderAsync proc(buffer: var Buffer) =
+          inc renders
+        app.onTickAsync proc(): Future[TickResult] {.async.} =
+          inc ticks
+          return trContinue
+        app.onFrameAsync proc(area: Rect, app: AsyncApp) =
+          inc frames
+          if frames == 4:
+            resumedAt = getMonoTime()
+            waitFor app.resumeAsync()
+        proc run() =
+          discard captureStdout(
+            proc() =
+              app.withReader:
+                waitFor app.suspendAsync()
+                started = getMonoTime()
+                while app.isSuspended and ticks < 100:
+                  check waitFor app.tickAsync()
+          )
+
+        withStdinInput("", run)
+        check not app.isSuspended
+        check frames == 4
+        # Three frame intervals of 50 ms after the first frame.
+        check (resumedAt - started).inMilliseconds >= 140
+        check ticks < 20
+
+      test "a run after a quit while suspended starts unsuspended":
+        let app =
+          newAsyncApp(AppConfig(alternateScreen: false, rawMode: false, targetFps: 60))
+        var ticks, keys = 0
+        app.onEventAsync proc(event: Event): Future[EventResult] {.async.} =
+          inc keys
+          return erQuit
+        app.onTickAsync proc(app: AsyncApp): Future[TickResult] {.async.} =
+          inc ticks
+          if ticks == 1:
+            await app.suspendAsync()
+            app.quit()
+          elif ticks > 100:
+            app.quit()
+          return trContinue
+        proc run() =
+          discard captureStdout(
+            proc() =
+              waitFor app.runAsync()
+          )
+
+        withStdinInput("", run)
+        check not app.isSuspended
+        check keys == 0
+        withStdinInput("a", run)
+        check keys == 1
+
+      test "a failed resume leaves the loop running and can be retried":
+        let seen = Seen()
+        let app = watchedApp(seen)
+        app.terminal.alternateScreen = true
+        var failed = false
+        proc run() =
+          discard captureStdout(
+            proc() =
+              app.withReader:
+                waitFor app.suspendAsync()
+                # Writes to a read-only stdout fail.
+                let saved = dup(STDOUT_FILENO)
+                let readOnly = open("/dev/null", O_RDONLY)
+                discard dup2(readOnly, STDOUT_FILENO)
+                try:
+                  waitFor app.resumeAsync()
+                except IOError:
+                  failed = true
+                finally:
+                  discard dup2(saved, STDOUT_FILENO)
+                  discard close(saved)
+                  discard close(readOnly)
+                check app.isSuspended
+                check waitFor app.tickAsync()
+                check seen.keys == "a"
+                check seen.renders == 1
+                waitFor app.resumeAsync()
+                check not app.isSuspended
+                check app.terminal.alternateScreen
+          )
+
+        withStdinInput("a", run)
+        check failed
+
+      test "a quit while suspended draws no last inline frame":
+        var output: string
+        var renders = 0
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let app = newAsyncApp(
+              DefaultAppConfig.withRawMode(false).withViewport(
+                Viewport(kind: vkInline, height: 2)
+              )
+            )
+            app.onRenderAsync proc(buffer: var Buffer) =
+              inc renders
+            app.onTickAsync proc(app: AsyncApp): Future[TickResult] {.async.} =
+              await app.suspendAsync()
+              app.quit()
+              return trContinue
+            typeInto(master, "\e[1;1R")
+            waitFor(app.runAsync()),
+        )
+        if not ran:
+          skip()
+        else:
+          check renders == 0
+
     suite "AsyncApp readAvailableEvents":
       privateAccess(AsyncApp)
 
