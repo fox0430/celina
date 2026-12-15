@@ -411,7 +411,7 @@ proc generateRenderBatch*(changes: seq[tuple[pos: Position, cell: Cell]]): Rende
       lastStyle = change.cell.style
 
     # Sanitize per cell: collapsing the joined run would drop its other cells.
-    currentText.add(sanitizeCellSymbol(change.cell.symbol))
+    currentText.addSanitizedCellSymbol(change.cell.symbol)
     lastPos.x = change.pos.x
 
   # Flush final text
@@ -462,7 +462,7 @@ proc buildOutputString*(batch: RenderBatch): string =
     of RckSetStyle:
       result.add(cmd.style.toAnsiSequence())
     of RckWriteText:
-      result.add(sanitizeCellSymbol(cmd.text))
+      result.addSanitizedCellSymbol(cmd.text)
     of RckClearScreen:
       # Also resets SGR: a style set before the clear does not carry over.
       result.add(ResetAndClearScreenSeq)
@@ -488,8 +488,8 @@ proc calculateSimpleDiff*(
     # Same size, find differences
     for y in 0 ..< newBuffer.area.height:
       for x in 0 ..< newBuffer.area.width:
-        let oldCell = oldBuffer[x, y]
-        let newCell = newBuffer[x, y]
+        let oldCell {.cursor.} = oldBuffer.cellAt(x, y)
+        let newCell {.cursor.} = newBuffer.cellAt(x, y)
 
         if oldCell != newCell:
           result.add((pos: pos(x, y), cell: newCell))
@@ -534,7 +534,7 @@ proc buildDifferentialOutput*(
           result.add(change.cell.style.toAnsiSequence())
         currentStyle = change.cell.style
 
-      result.add(sanitizeCellSymbol(change.cell.symbol))
+      result.addSanitizedCellSymbol(change.cell.symbol)
 
     # Close any open hyperlink and reset any lingering style at the end
     if currentHyperlink.len > 0:
@@ -550,8 +550,8 @@ proc buildDifferentialOutput*(
   # Cell-by-cell scan; runs of identical style share a single SGR sequence
   for y in 0 ..< newBuffer.area.height:
     for x in 0 ..< newBuffer.area.width:
-      let oldCell = oldBuffer[x, y]
-      let newCell = newBuffer[x, y]
+      let oldCell {.cursor.} = oldBuffer.cellAt(x, y)
+      let newCell {.cursor.} = newBuffer.cellAt(x, y)
 
       if oldCell != newCell:
         # Shadow cell (right half of a wide char): the lead already advanced
@@ -586,7 +586,7 @@ proc buildDifferentialOutput*(
             result.add(newCell.style.toAnsiSequence())
           currentStyle = newCell.style
 
-        result.add(sanitizeCellSymbol(newCell.symbol))
+        result.addSanitizedCellSymbol(newCell.symbol)
 
         # Update cursor position (we wrote one character)
         lastCursorPos = (x + 1, y)
@@ -621,7 +621,7 @@ proc buildFullRenderOutput*(
     var cursorX = -1 # Column the cursor is at on this line; -1 = not positioned
 
     for x in 0 ..< buffer.area.width:
-      let cell = buffer[x, y]
+      let cell {.cursor.} = buffer.cellAt(x, y)
 
       # Shadow cell (right half of a wide character): emit nothing — the wide
       # glyph already advanced the cursor two columns. A space here would shift
@@ -661,7 +661,7 @@ proc buildFullRenderOutput*(
         lastStyle = cell.style
 
       # Add the character
-      result.add(sanitizeCellSymbol(cell.symbol))
+      result.addSanitizedCellSymbol(cell.symbol)
       cursorX = x + 1
 
   # Close any open hyperlink at the end

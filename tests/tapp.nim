@@ -6,6 +6,7 @@ import ../celina
 import ../celina/core/app {.all.}
 import ../celina/core/terminal {.all.}
 import ../celina/core/tick_common
+from ../celina/core/buffer as core_buffer import nil
 from ../celina/core/screen_state import originRow
 from ../celina/core/terminal_common import makeResetAndClearBelowSeq
 
@@ -16,6 +17,17 @@ when defined(posix):
 # Legacy `bool`-returning handler overloads are exercised below to
 # verify backward compatibility; silence their Deprecated warnings.
 {.push warning[Deprecated]: off.}
+
+suite "Module exports":
+  test "renderer-only buffer procs are not exported":
+    var text = ""
+    let buffer = newBuffer(1, 1)
+    check compiles(buffer[0, 0])
+    check not compiles(buffer.cellAt(0, 0))
+    check not compiles(text.addSanitizedCellSymbol("a"))
+    # The same calls must exist in the module, or a rename would hide a leak.
+    check compiles(core_buffer.cellAt(buffer, 0, 0))
+    check compiles(core_buffer.addSanitizedCellSymbol(text, "a"))
 
 suite "App Creation and Configuration":
   test "newApp with default config":

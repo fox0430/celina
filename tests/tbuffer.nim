@@ -1659,6 +1659,12 @@ suite "Output Escape Sanitization (T1)":
     check cell(" ").symbol == " "
     check cell("").symbol == ""
 
+  test "addSanitizedCellSymbol appends what sanitizeCellSymbol returns":
+    for s in ["", " ", "a", "世", "e\u0301", "a\x07", "世\x1b", "\x9b", $Rune(0x9B)]:
+      var dest = "x"
+      dest.addSanitizedCellSymbol(s)
+      check dest == "x" & sanitizeCellSymbol(s)
+
   test "cell() removes controls from hyperlink":
     check cell("x", defaultStyle(), "https://x/\x07y").hyperlink == "https://x/y"
     check cell("x", defaultStyle(), "https://x/\x1b\\y").hyperlink == "https://x/\\y"
