@@ -1279,6 +1279,22 @@ suite "Terminal Common Module Tests":
       check bPos >= 0
       check bPos > aPos
 
+    test "cells with the same sanitized link share one sequence":
+      # Raw writes bypass the Buffer sanitizers.
+      privateAccess(Buffer)
+      var buffer = newBuffer(4, 1)
+      for x, link in ["https://x/y", "https://x/\x07y", "https://x/y", "\x07"]:
+        buffer.content[0][x] = Cell(symbol: "a", style: defaultStyle(), hyperlink: link)
+
+      for output in [
+        buildDifferentialOutput(newBuffer(4, 1), buffer),
+        buildDifferentialOutput(newBuffer(1, 1), buffer),
+        buildFullRenderOutput(buffer),
+      ]:
+        check output.count(makeHyperlinkStartSeq("https://x/y")) == 1
+        check output.count(Osc8Start) == 2 # the link and its reset
+        check output.endsWith(Osc8Reset & "a")
+
     test "wide characters with hyperlink":
       var buffer1 = newBuffer(10, 1)
       var buffer2 = newBuffer(10, 1)
