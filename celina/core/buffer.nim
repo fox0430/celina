@@ -160,6 +160,15 @@ proc sanitizeCellSymbol*(s: string): string =
   ## stays empty to preserve shadow cells. Assumes a terminal in UTF-8 mode.
   sanitizeControls(s, replaceWithSpace = true)
 
+proc addSanitizedCellSymbol*(dest: var string, s: string) =
+  ## `dest.add(sanitizeCellSymbol(s))` without copying a clean `s` first.
+  ## Internal to the renderer; not exported from `celina`.
+  var rewritten: string
+  if rewriteControls(s, replaceWithSpace = true, rewritten):
+    dest.add(rewritten)
+  else:
+    dest.add(s)
+
 proc sanitizeHyperlink*(s: string): string =
   ## Strip C0/C1/DEL for an OSC 8 sequence. Ill-formed UTF-8 yields `""`.
   sanitizeControls(s, replaceWithSpace = false)
@@ -625,6 +634,11 @@ proc `[]`*(buffer: Buffer, x, y: int): Cell =
     buffer.content[y][x]
   else:
     cell() # Return empty cell for out-of-bounds access
+
+proc cellAt*(buffer: Buffer, x, y: int): lent Cell {.inline.} =
+  ## `buffer[x, y]` without the copy; the position must be inside the buffer.
+  ## Internal to the renderer; not exported from `celina`.
+  buffer.content[y][x]
 
 proc `[]`*(buffer: Buffer, pos: Position): Cell {.inline.} =
   ## Get cell at position

@@ -12,7 +12,8 @@ import async_backend
 
 import ../core/[buffer, geometry, colors]
 
-export buffer, geometry, colors
+export geometry, colors
+export buffer except addSanitizedCellSymbol, cellAt
 
 type
   AsyncBuffer* = ref object ## Reference to a Buffer for async operations

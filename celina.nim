@@ -78,8 +78,11 @@ import celina/async/async_backend
 export unicode
 
 export
-  geometry, colors, buffer, events, layout, errors, app, app_delegation, app_handlers,
-  renderer, cursor, fps, windows, borders
+  geometry, colors, events, layout, errors, app, app_delegation, app_handlers, renderer,
+  cursor, fps, windows, borders
+
+# The excluded procs are for the renderer only.
+export buffer except addSanitizedCellSymbol, cellAt
 
 # The inline viewport is set up through `AppConfig.viewport`.
 export terminal except anchorInline, reanchorInline, viewportSize

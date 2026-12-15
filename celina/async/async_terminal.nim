@@ -492,7 +492,7 @@ proc renderCellAsync*(cell: Cell, x, y: int) {.async.} =
   var output = makeCursorPositionSeq(x, y)
   if styleSeq.len > 0:
     output.add(styleSeq)
-  output.add(sanitizeCellSymbol(cell.symbol))
+  output.addSanitizedCellSymbol(cell.symbol)
   if styleSeq.len > 0:
     output.add(resetSequence())
 
