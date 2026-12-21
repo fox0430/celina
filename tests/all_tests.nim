@@ -5,7 +5,7 @@ import
   ttabs, tprogress, tcursor, tfps, trenderer, ttext, tlist, tinput, tpanel, tscrollbar,
   tescape_sequence_logic, tkey_logic, tmouse_logic, tutf8_utils, tconfig, tpaste,
   ttick_common, twidget_dispatch, tfps_render_control, twith_builders, toutput_stream,
-  tscreen_state
+  tscreen_state, tcolor_support, tcolor_support_exports, tterminfo
 
 import ../celina/async/async_backend
 

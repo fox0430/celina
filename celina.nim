@@ -30,6 +30,7 @@
 ## - `app <celina/core/app.html>`_ — Application lifecycle and event loop
 ## - `borders <celina/core/borders.html>`_ — Border kinds and characters for widgets and windows
 ## - `buffer <celina/core/buffer.html>`_ — Screen buffer for managing terminal content
+## - `color_support <celina/core/color_support.html>`_ — Terminal color support detection
 ## - `colors <celina/core/colors.html>`_ — Color and style definitions
 ## - `config <celina/core/config.html>`_ — Application configuration (`AppConfig`)
 ## - `cursor <celina/core/cursor.html>`_ — Cursor control and state management
@@ -70,7 +71,7 @@ import std/unicode
 import
   celina/core/[
     geometry, colors, buffer, events, terminal, layout, errors, terminal_common, app,
-    app_delegation, app_handlers, renderer, cursor, fps, windows, borders,
+    app_delegation, app_handlers, renderer, cursor, fps, windows, borders, color_support,
   ]
 
 import celina/async/async_backend
@@ -80,6 +81,11 @@ export unicode
 export
   geometry, colors, events, layout, errors, app, app_delegation, app_handlers, renderer,
   cursor, fps, windows, borders
+
+# Terminfo parsing and the lower-level detection helper stay internal to color_support.
+export
+  color_support.ColorSupport, color_support.ColorSupportEnv,
+  color_support.currentColorSupportEnv, color_support.detectColorSupport
 
 # The excluded procs are for the renderer only.
 export buffer except addSanitizedCellSymbol, cellAt
