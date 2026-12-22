@@ -733,11 +733,8 @@ suite "Cursor position query":
         discard dup2(savedOut, STDOUT_FILENO)
         discard close(savedIn)
         discard close(savedOut)
-      discard fcntl(master, F_SETFL, fcntl(master, F_GETFL) or O_NONBLOCK)
-      var buf = newString(64)
-      let n = posix.read(master, addr buf[0], buf.len)
-      if n > 0:
-        sent = buf[0 ..< n]
+      # Reset, text and query are separate writes, so one read can miss some.
+      drainPty(master, sent)
       discard close(slave)
       discard close(master)
       check sent == AbortPartialSeq & "Name: \x1b[6n"

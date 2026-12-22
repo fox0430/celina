@@ -163,7 +163,7 @@ proc openPtyPair*(): tuple[master, slave: cint] =
   discard close(master)
   (cint(-1), cint(-1))
 
-proc drainPty(master: cint, output: var string) =
+proc drainPty*(master: cint, output: var string) =
   ## Append what the slave side wrote and the master has not read yet.
   discard fcntl(master, F_SETFL, fcntl(master, F_GETFL) or O_NONBLOCK)
   var buf = newString(4096)
