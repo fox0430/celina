@@ -216,6 +216,10 @@ when hasAsyncSupport:
       let terminal = newAsyncTerminal()
       check not compiles(terminal.anchorInlineAsync(nil, 3))
       check not compiles(terminal.reanchorInlineAsync(nil))
+      check not compiles(terminal.dropExitMove())
+      check not compiles(terminal.cleanupCount)
+      check not compiles(terminal.raiseIfCleanedSince(0))
+      check not compiles(terminal.whileOurs(0))
       check not compiles(terminal.viewportSize())
 
   suite "Backend Configuration":

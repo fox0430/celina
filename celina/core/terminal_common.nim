@@ -743,7 +743,10 @@ proc pollWritable*(fd: cint, timeoutMs: int): WriteWaitOutcome =
   wwNotReady
 
 proc writeAllBlocking*(
-    fd: cint, data: string, maxBlockedWaits = WriteMaxBlockedWaits
+    fd: cint,
+    data: string,
+    maxBlockedWaits = WriteMaxBlockedWaits,
+    makeNonBlocking = false,
 ): int =
   ## The single shared blocking write loop: loops on `posix.write(fd, ...)` until
   ## every byte of `data` is written or it gives up after `maxBlockedWaits`
@@ -753,18 +756,38 @@ proc writeAllBlocking*(
   ## count is the signal that output was truncated. `maxBlockedWaits = 1` makes
   ## one try that never waits.
   ##
+  ## With `makeNonBlocking`, a blocking fd is made non-blocking for each
+  ## single write call (its flags are restored before waiting), so a full
+  ## pipe or a tty that cannot be reopened still stops after the wait budget
+  ## instead of blocking forever.
+  ##
   ## `writeStdoutBlocking` (async/async_io.nim) and the sync `writeWithRetry`
   ## (terminal.nim) both delegate here through `writeStream` in
   ## output_stream.nim.
   if data.len == 0:
     return 0
 
+  let flags =
+    if makeNonBlocking:
+      fcntl(fd, F_GETFL)
+    else:
+      -1
+  let changeFlags = flags != -1 and (flags and O_NONBLOCK) == 0
+
   var
     total = 0
     blockedWaits = 0
   try:
     while total < data.len:
-      let n = posix.write(fd, unsafeAddr data[total], data.len - total).int
+      var n: int
+      if changeFlags:
+        discard fcntl(fd, F_SETFL, flags or O_NONBLOCK)
+        n = posix.write(fd, unsafeAddr data[total], data.len - total).int
+        let err = errno
+        discard fcntl(fd, F_SETFL, flags)
+        errno = err
+      else:
+        n = posix.write(fd, unsafeAddr data[total], data.len - total).int
 
       case classifyWriteResult(n)
       of woProgress:

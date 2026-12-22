@@ -69,7 +69,8 @@ proc keepLastStyle(renderer: AsyncRenderer) =
 proc presentAsync*(
     renderer: AsyncRenderer, force: bool = false
 ): Future[StreamWrite] {.async.} =
-  ## `renderAsync` that reports how much of the frame went out.
+  ## `renderAsync` that reports how much of the frame went out: `swNone` while
+  ## another program has the terminal.
   let cursorState = renderer.cursorManager.getState()
 
   # Zero-copy: hand the live AsyncBuffer straight to the terminal. It swaps the
@@ -101,7 +102,8 @@ proc renderAsync*(renderer: AsyncRenderer, force: bool = false) {.async.} =
 
 proc present*(renderer: AsyncRenderer, force: bool = false): Option[StreamWrite] =
   ## Blocking `presentAsync`, for code that cannot await. None, writing
-  ## nothing, while another writer holds the stdout lock.
+  ## nothing, while another writer holds the stdout lock or another program has
+  ## the terminal.
   let cursorState = renderer.cursorManager.getState()
   result = renderer.terminal.presentWithCursorAdopt(
     renderer.asyncBuffer,
@@ -116,7 +118,8 @@ proc present*(renderer: AsyncRenderer, force: bool = false): Option[StreamWrite]
 
 proc render*(renderer: AsyncRenderer, force: bool = false): bool =
   ## Blocking `renderAsync`, for code that cannot await. Returns false, writing
-  ## nothing, while another writer holds the stdout lock.
+  ## nothing, while another writer holds the stdout lock or another program has
+  ## the terminal.
   renderer.present(force).isSome
 
 proc renderDiffAsync*(renderer: AsyncRenderer) {.async.} =

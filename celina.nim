@@ -106,4 +106,7 @@ when hasAsyncSupport:
   import celina/async/[async_app, async_terminal, async_buffer, async_events]
 
   export async_app, async_buffer, async_events
-  export async_terminal except anchorInlineAsync, reanchorInlineAsync, viewportSize
+  export async_terminal except
+    anchorInlineAsync, reanchorInlineAsync, viewportSize, dropExitMove, cleanupCount,
+    raiseIfCleanedSince, withTurn, isLent, reclaim, reclaimForSetup, resumeInTurn,
+    turnOnInTurn, owesModes, settleOwedAsync, whileOurs, TerminalMode

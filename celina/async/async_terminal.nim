@@ -15,21 +15,43 @@
 ##   # await showCursorAsync()   # Wrong - bypasses renderer
 ## ```
 
-import std/[termios, posix, options, strutils]
+import std/[deques, termios, posix, options, strutils]
 
 import async_backend, async_buffer
 import ../core/[geometry, colors, buffer, terminal_common, errors, screen_state]
 from async_io import
-  AsyncInputReader, clearPendingByteAsync, tryWriteAsync, writeOrRaiseAsync,
-  writeStdoutAsync, tryWriteBlocking, writeOrRaiseBlocking, withStdoutLock,
-  withStdoutLockNow, queryCursorPositionAsync, writeStdoutBlocking
+  AsyncInputReader, clearPendingByteAsync, tryWriteAsync, StdoutStalledError,
+  TerminalAbortedError, untilSent, writeOrRaiseAsync, writeStdoutAsync,
+  tryWriteOkBlocking, writeOrRaiseBlocking, withStdoutLock, withStdoutLockNow,
+  isStdoutLocked, queryCursorPositionOrRaiseAsync, writeStdoutBlocking,
+  raiseIfShortWrite
 from ../core/output_stream import
-  StreamWrite, swAll, swNone, swPartial, srAbort, srOsc8, srSgr, srSyncEnd, outcomeOf,
-  setPendingReset, writeStream, writeStreamLocked
+  abortWaitingWrite, StreamWrite, swAll, swNone, swPartial, srAbort, srOsc8, srSgr,
+  srSyncEnd, outcomeOf, setPendingReset, writeStream, writeStreamLocked, streamFd,
+  StreamStop, ssStalled, MayWrite
 
 export StreamWrite
 
 type
+  TerminalMode* {.pure.} = enum
+    ## In the order they are turned on. They are turned off in reverse.
+    tmAlternateScreen
+    tmRawMode ## set with `tcsetattr`, so it never waits
+    tmMouse
+    tmBracketedPaste
+    tmFocusEvents
+    tmSyncOutput
+    tmHiddenCursor ## frames change it too, so its flag is only a hint
+
+  TerminalOwner {.pure.} = enum
+    toApp
+    toLending ## a suspend in progress
+    toOther ## another program has the terminal
+    toReturning ## a resume in progress
+    toUnsettled
+      ## The app has it back, but a suspend or a resume did not finish, so some
+      ## modes may not be as wanted.
+
   AsyncTerminal* = ref object ## Async terminal interface for screen management
     size*: Size
     alternateScreen*: bool
@@ -45,9 +67,46 @@ type
     stdoutFd*: AsyncFD
     rawModeEnabled: bool # Track raw mode state internally
     originalTermios: Termios # Store original terminal settings per instance
-    suspendState: SuspendState
+    owner: TerminalOwner
+      ## Changes only within `withTurn`, except by a cleanup and at the end of a
+      ## run.
+    wanted: array[TerminalMode, bool]
+      ## What the app wants. A suspend does not change it. The flags above tell
+      ## what the terminal has; `settleAsync` sends the difference.
+    blockingSwitches: array[TerminalMode, int]
+      ## Counts them, so an async switch that waited for its turn does not
+      ## override a later blocking one.
+    cursorHidden: bool ## the last `tmHiddenCursor` sent
+    unsure: set[TerminalMode]
+      ## Modes whose flag may be wrong, or whose blocking switch did not go out:
+      ## to be sent again.
+    cleanups: int
+      ## Counts the start and the end of each cleanup, so a call made before the
+      ## end sees that a cleanup overtook it.
+    cleaning: int ## Async cleanups in progress.
+    cleanupWaiters: seq[Future[void]]
+    turnTaken: bool
+    turnWaiters: Deque[Future[void]]
+    pendingInlineLines: int ## Line feeds of an inline placement that did not go out yet.
+    pendingInlineAnchor: InlineAnchor
+    pendingInlineTermSize: Size ## Terminal size the pending anchor was planned for.
+    hasPendingInline: bool
 
   AsyncTerminalError* = object of CatchableError
+
+  WriteBudget = object ## The wait budget shared by the steps of one cleanup.
+    maxBlockedWaits: int
+
+proc initWriteBudget(): WriteBudget =
+  WriteBudget(maxBlockedWaits: WriteMaxBlockedWaits)
+
+proc degradeWriteBudget(budget: var WriteBudget) {.inline.} =
+  ## A step made no progress: try the remaining steps once without waiting.
+  budget.maxBlockedWaits = 1
+
+proc noteWrite(budget: var WriteBudget, written, expected: int) {.inline.} =
+  if written < expected:
+    budget.degradeWriteBudget()
 
 proc lastBuffer*(terminal: AsyncTerminal): var Buffer {.inline.} =
   ## The frame the terminal shows while the screen is known. Writable, as in
@@ -111,6 +170,128 @@ proc newAsyncTerminal*(): AsyncTerminal =
   # (it records a blank screen, which is what a diff then needs).
   result.lastBuffer = newBuffer(rect(0, 0, result.size.width, result.size.height))
 
+proc takeTurn(terminal: AsyncTerminal): bool =
+  result = not terminal.turnTaken
+  terminal.turnTaken = true
+
+proc waitForTurn(terminal: AsyncTerminal): Future[void] =
+  result = newFuture[void]("waitForTurn")
+  terminal.turnWaiters.addLast(result)
+
+proc endTurn(terminal: AsyncTerminal) =
+  while terminal.turnWaiters.len > 0:
+    let waiter = terminal.turnWaiters.popFirst()
+    if not waiter.finished: # A cancelled one stays in the queue.
+      waiter.complete()
+      return
+  terminal.turnTaken = false
+
+proc waitForCleanup(terminal: AsyncTerminal): Future[void] =
+  result = newFuture[void]("waitForCleanup")
+  terminal.cleanupWaiters.add(result)
+
+proc beginCleanup(terminal: AsyncTerminal) =
+  inc terminal.cleanups
+  inc terminal.cleaning
+
+proc endCleanup(terminal: AsyncTerminal) =
+  inc terminal.cleanups
+  dec terminal.cleaning
+  if terminal.cleaning == 0:
+    for waiter in move(terminal.cleanupWaiters):
+      if not waiter.finished:
+        waiter.complete()
+
+template withTurn*(terminal: AsyncTerminal, body: untyped) =
+  ## Run a setup, a suspend, a resume or an async mode switch, one at a time and
+  ## in call order: each can wait long for the terminal, and two at once would
+  ## undo each other. A cleanup does not take a turn; it ends the wait of the
+  ## one that has it, and the next one starts after it. A call made before the
+  ## cleanup ended must then leave the terminal alone (`cleanups`), and returns
+  ## after it, so that the caller does not write into its steps. Not
+  ## reentrant: public procs take the turn, the `...InTurn` ones expect it.
+  block:
+    let owner = terminal
+    var held = false
+    try:
+      if not owner.takeTurn():
+        await owner.waitForTurn()
+      held = true
+      while owner.cleaning > 0:
+        await owner.waitForCleanup()
+      body
+      while owner.cleaning > 0:
+        await owner.waitForCleanup()
+    finally:
+      if held:
+        owner.endTurn()
+
+proc isLent*(terminal: AsyncTerminal): bool {.inline.} =
+  ## Whether the app must leave the terminal alone: another program has it, is
+  ## about to get it, or is giving it back.
+  terminal.owner in {toLending, toOther, toReturning}
+
+proc whileOurs*(terminal: AsyncTerminal, cleanups: int): MayWrite =
+  ## For a write of the app: says no once a cleanup started after `cleanups` was
+  ## read, or while the terminal is lent.
+  result = proc(): bool =
+    terminal.cleanups == cleanups and not terminal.isLent
+
+proc isSuspended*(terminal: AsyncTerminal): bool {.inline.} =
+  ## Check if terminal is currently suspended. Also true after a suspend or a
+  ## resume that did not finish. A cleanup does not end a suspend; `resumeAsync`
+  ## does, and leaves the modes off then.
+  terminal.owner in {toOther, toReturning, toUnsettled}
+
+proc reclaim*(terminal: AsyncTerminal) {.inline.} =
+  ## Forget that the terminal was lent, when a run ends.
+  terminal.owner = toApp
+
+proc clearPendingInline(terminal: AsyncTerminal) {.inline.} =
+  terminal.hasPendingInline = false
+  terminal.pendingInlineLines = 0
+
+proc applyTermios(t: var Termios): bool =
+  ## `TCSAFLUSH` without its wait for the output to drain, which on macOS blocks
+  ## while the terminal is stalled. Drops unread input the same way.
+  result = tcsetattr(STDIN_FILENO, TCSANOW, addr t) != -1
+  if result:
+    discard tcflush(STDIN_FILENO, TCIFLUSH)
+
+proc setRawMode(terminal: AsyncTerminal, reader: AsyncInputReader) =
+  if terminal.rawModeEnabled:
+    return # Already enabled
+
+  if tcgetattr(STDIN_FILENO, addr terminal.originalTermios) == -1:
+    when defined(celinaDebug):
+      stderr.writeLine("Warning: Failed to get terminal attributes")
+    return
+
+  var raw = terminal.originalTermios
+  applyTerminalConfig(raw, getRawModeConfig())
+
+  if not applyTermios(raw):
+    when defined(celinaDebug):
+      stderr.writeLine("Warning: Failed to set raw mode")
+    return
+
+  terminal.rawMode = true
+  terminal.rawModeEnabled = true
+  if not reader.isNil:
+    reader.clearPendingByteAsync()
+
+proc unsetRawMode(terminal: AsyncTerminal, reader: AsyncInputReader) =
+  if not terminal.rawModeEnabled:
+    return # Not enabled
+
+  if not applyTermios(terminal.originalTermios):
+    when defined(celinaDebug):
+      stderr.writeLine("Warning: Failed to restore terminal settings")
+  terminal.rawMode = false
+  terminal.rawModeEnabled = false
+  if not reader.isNil:
+    reader.clearPendingByteAsync()
+
 proc enableRawMode*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) =
   ## Enable raw mode for direct key input
   ## Best effort - logs errors in debug mode but doesn't raise
@@ -123,26 +304,17 @@ proc enableRawMode*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) =
   ## resync byte stashed in the previous mode will surface as a phantom
   ## keypress after the toggle. The `nil` default exists only for
   ## standalone terminal users who manage no reader at all.
-  if terminal.rawModeEnabled:
-    return # Already enabled
-
-  if tcgetattr(STDIN_FILENO, addr terminal.originalTermios) == -1:
-    when defined(celinaDebug):
-      stderr.writeLine("Warning: Failed to get terminal attributes")
+  ##
+  ## Unlike the other modes, it changes at once while suspended, for the time of
+  ## the suspend only.
+  if terminal.cleaning > 0:
+    return # as in `switchBlocking`
+  if terminal.owner == toLending:
+    terminal.wanted[tmRawMode] = true # for the resume
     return
-
-  var raw = terminal.originalTermios
-  applyTerminalConfig(raw, getRawModeConfig())
-
-  if tcsetattr(STDIN_FILENO, TCSAFLUSH, addr raw) == -1:
-    when defined(celinaDebug):
-      stderr.writeLine("Warning: Failed to set raw mode")
-    return
-
-  terminal.rawMode = true
-  terminal.rawModeEnabled = true
-  if not reader.isNil:
-    reader.clearPendingByteAsync()
+  terminal.setRawMode(reader)
+  if terminal.owner != toOther:
+    terminal.wanted[tmRawMode] = terminal.rawModeEnabled
 
 proc disableRawMode*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) =
   ## Disable raw mode, restoring original terminal settings
@@ -152,164 +324,369 @@ proc disableRawMode*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) =
   ## the mode transition. Same ownership rule as `enableRawMode`: callers
   ## that hold a reader MUST pass it to avoid a phantom keypress after
   ## the toggle.
-  if not terminal.rawModeEnabled:
-    return # Not enabled
+  if terminal.owner != toOther:
+    terminal.wanted[tmRawMode] = false
+  terminal.unsetRawMode(reader)
 
-  if tcsetattr(STDIN_FILENO, TCSAFLUSH, addr terminal.originalTermios) == -1:
-    when defined(celinaDebug):
-      stderr.writeLine("Warning: Failed to restore terminal settings")
-  terminal.rawMode = false
-  terminal.rawModeEnabled = false
-  if not reader.isNil:
-    reader.clearPendingByteAsync()
+proc modeSeq(mode: TerminalMode, on: bool): string =
+  case mode
+  of tmAlternateScreen:
+    if on: AlternateScreenEnter else: AlternateScreenExit
+  of tmMouse:
+    if on:
+      enableMouseMode(MouseSGR)
+    else:
+      disableMouseMode(MouseSGR)
+  of tmBracketedPaste:
+    if on: BracketedPasteEnable else: BracketedPasteDisable
+  of tmFocusEvents:
+    if on: FocusEventsEnable else: FocusEventsDisable
+  of tmSyncOutput:
+    if on: SyncOutputEnable else: SyncOutputDisable
+  of tmHiddenCursor:
+    if on: HideCursorSeq else: ShowCursorSeq
+  of tmRawMode:
+    ""
+
+proc flag(terminal: AsyncTerminal, mode: TerminalMode): bool =
+  case mode
+  of tmAlternateScreen: terminal.alternateScreen
+  of tmRawMode: terminal.rawModeEnabled
+  of tmMouse: terminal.mouseEnabled
+  of tmBracketedPaste: terminal.bracketedPasteEnabled
+  of tmFocusEvents: terminal.focusEventsEnabled
+  of tmSyncOutput: terminal.syncOutputEnabled
+  of tmHiddenCursor: terminal.cursorHidden
+
+proc isSet(terminal: AsyncTerminal, mode: TerminalMode, on: bool): bool =
+  ## Whether the terminal is known to have `mode` in the state `on`.
+  mode notin terminal.unsure and terminal.flag(mode) == on
+
+proc recordMode(terminal: AsyncTerminal, mode: TerminalMode, on: bool) =
+  case mode
+  of tmAlternateScreen:
+    terminal.alternateScreen = on
+    # The other screen has other content.
+    terminal.screen.invalidate()
+  of tmMouse:
+    terminal.mouseEnabled = on
+  of tmBracketedPaste:
+    terminal.bracketedPasteEnabled = on
+  of tmFocusEvents:
+    terminal.focusEventsEnabled = on
+  of tmSyncOutput:
+    terminal.syncOutputEnabled = on
+  of tmHiddenCursor:
+    terminal.cursorHidden = on
+  of tmRawMode:
+    discard
+  terminal.unsure.excl mode
+
+proc goal(terminal: AsyncTerminal, mode: TerminalMode): bool =
+  ## The state `mode` must have now: off while another program has the terminal.
+  terminal.wanted[mode] and terminal.owner notin {toLending, toOther}
+
+proc reclaimForSetup*(terminal: AsyncTerminal) =
+  ## `reclaim` for a setup, which replaces the resume: the modes that a suspend
+  ## turned off are not wanted any more.
+  if terminal.isSuspended:
+    for mode in TerminalMode:
+      terminal.wanted[mode] = terminal.flag(mode)
+  terminal.reclaim()
+
+proc wantAllOff(terminal: AsyncTerminal) =
+  ## A cleanup overrides every switch still waiting, and the modes to restore.
+  ## It does not end a suspend: the other program may still be running.
+  reset(terminal.wanted)
+  if terminal.owner == toUnsettled:
+    terminal.owner = toApp
+
+proc sendBlocking(
+    terminal: AsyncTerminal,
+    mode: TerminalMode,
+    on: bool,
+    takeLock = true,
+    maxBlockedWaits = WriteMaxBlockedWaits,
+): bool =
+  ## Best effort: the flag changes only when the sequence went out in full.
+  if not terminal.isSet(mode, on):
+    terminal.unsure.incl mode
+    var ok = false
+    if takeLock:
+      discard withStdoutLockNow:
+        ok = tryWriteOkBlocking(modeSeq(mode, on), maxBlockedWaits)
+    else:
+      ok = tryWriteOkBlocking(modeSeq(mode, on), maxBlockedWaits)
+    if ok:
+      terminal.recordMode(mode, on)
+      return true
+    return false
+  true
+
+proc switchBlocking(terminal: AsyncTerminal, mode: TerminalMode, on: bool) =
+  # Takes no turn, so it can come during a suspend, a resume or a cleanup.
+  if on and terminal.cleaning > 0:
+    return # It would outlive the cleanup.
+  terminal.wanted[mode] = on
+  inc terminal.blockingSwitches[mode]
+  if terminal.owner in {toLending, toOther}:
+    return
+  if terminal.goal(mode) == on:
+    discard terminal.sendBlocking(mode, on)
 
 # Alternate screen control
 proc enableAlternateScreen*(terminal: AsyncTerminal) =
   ## Switch to alternate screen buffer.
-  ## Raises IOError if the sequence cannot be written in full.
-  if not terminal.alternateScreen:
-    writeOrRaiseBlocking(AlternateScreenEnter)
-    terminal.alternateScreen = true
+  ## Raises IOError if the sequence cannot be written in full, or while a
+  ## cleanup is in progress.
+  if terminal.cleaning > 0:
+    raise newException(IOError, "A cleanup is in progress")
+  let before = terminal.wanted[tmAlternateScreen]
+  terminal.wanted[tmAlternateScreen] = true
+  if terminal.goal(tmAlternateScreen) and not terminal.isSet(tmAlternateScreen, true):
+    var ok = false
+    var msg = ""
+    let locked = withStdoutLockNow:
+      try:
+        writeOrRaiseBlocking(AlternateScreenEnter)
+        ok = true
+      except IOError as e:
+        msg = e.msg
+    if not locked or not ok:
+      terminal.wanted[tmAlternateScreen] = before
+      if not locked:
+        raise newException(IOError, "Terminal is busy")
+      raise newException(IOError, msg)
+    terminal.recordMode(tmAlternateScreen, true)
+  inc terminal.blockingSwitches[tmAlternateScreen]
 
 proc disableAlternateScreen*(terminal: AsyncTerminal) =
   ## Switch back to main screen buffer.
   ## Best effort - doesn't raise on error to ensure cleanup can complete.
-  if terminal.alternateScreen:
-    tryWriteBlocking(AlternateScreenExit)
-    terminal.alternateScreen = false
+  terminal.switchBlocking(tmAlternateScreen, false)
 
 # Mouse control
 proc enableMouse*(terminal: AsyncTerminal) =
   ## Enable mouse reporting.
   ## Best effort - doesn't raise on error.
-  if not terminal.mouseEnabled:
-    tryWriteBlocking(enableMouseMode(MouseSGR))
-    terminal.mouseEnabled = true
+  terminal.switchBlocking(tmMouse, true)
 
 proc disableMouse*(terminal: AsyncTerminal) =
   ## Disable mouse reporting.
   ## Best effort - doesn't raise on error to ensure cleanup can complete.
-  if terminal.mouseEnabled:
-    tryWriteBlocking(disableMouseMode(MouseSGR))
-    terminal.mouseEnabled = false
+  terminal.switchBlocking(tmMouse, false)
 
 # Bracketed paste control
 proc enableBracketedPaste*(terminal: AsyncTerminal) =
   ## Enable bracketed paste mode for paste detection.
   ## Best effort - doesn't raise on error.
-  if not terminal.bracketedPasteEnabled:
-    tryWriteBlocking(BracketedPasteEnable)
-    terminal.bracketedPasteEnabled = true
+  terminal.switchBlocking(tmBracketedPaste, true)
 
 proc disableBracketedPaste*(terminal: AsyncTerminal) =
   ## Disable bracketed paste mode.
   ## Best effort - doesn't raise on error to ensure cleanup can complete.
-  if terminal.bracketedPasteEnabled:
-    tryWriteBlocking(BracketedPasteDisable)
-    terminal.bracketedPasteEnabled = false
+  terminal.switchBlocking(tmBracketedPaste, false)
 
 # Focus events control
 proc enableFocusEvents*(terminal: AsyncTerminal) =
   ## Enable focus event reporting (terminal sends ESC[I/O on focus change).
   ## Best effort - doesn't raise on error.
-  if not terminal.focusEventsEnabled:
-    tryWriteBlocking(FocusEventsEnable)
-    terminal.focusEventsEnabled = true
+  terminal.switchBlocking(tmFocusEvents, true)
 
 proc disableFocusEvents*(terminal: AsyncTerminal) =
   ## Disable focus event reporting.
   ## Best effort - doesn't raise on error to ensure cleanup can complete.
-  if terminal.focusEventsEnabled:
-    tryWriteBlocking(FocusEventsDisable)
-    terminal.focusEventsEnabled = false
+  terminal.switchBlocking(tmFocusEvents, false)
 
 # Synchronized output control
 proc enableSyncOutput*(terminal: AsyncTerminal) =
   ## Enable synchronized output mode (DEC private mode 2026).
   ## Terminal buffers output until mode is disabled, preventing flickering.
   ## Best effort - doesn't raise on error.
-  if not terminal.syncOutputEnabled:
-    tryWriteBlocking(SyncOutputEnable)
-    terminal.syncOutputEnabled = true
+  terminal.switchBlocking(tmSyncOutput, true)
 
 proc disableSyncOutput*(terminal: AsyncTerminal) =
   ## Disable synchronized output mode, flushing buffered output.
   ## Best effort - doesn't raise on error to ensure cleanup can complete.
-  if terminal.syncOutputEnabled:
-    tryWriteBlocking(SyncOutputDisable)
-    terminal.syncOutputEnabled = false
+  terminal.switchBlocking(tmSyncOutput, false)
 
 # Asynchronous mode toggles. Async twins of the sync toggles above;
-# the sync versions remain for the `cleanup` fallback and `restoreSuspendedFeatures`.
+# the sync versions remain for the `cleanup` fallback.
+#
+# These wait, yielding, for as long as the terminal does not drain: a frame that
+# gives up is repaired by the next one, but a lost mode change is not. Calls run
+# in order, each in its own turn. A call while suspended counts for the resume.
+proc settleAsync(
+    terminal: AsyncTerminal,
+    mode: TerminalMode,
+    cleanups: int,
+    maxBlockedWaits = WriteMaxBlockedWaits,
+    retry = true,
+) {.async.} =
+  ## Bring `mode` to its `goal`, which a blocking switch or a cleanup may change
+  ## meanwhile. Waits for the terminal to drain, or tries once without `retry`.
+  ## Gives up on a hard error, and once a cleanup started after `cleanups` was
+  ## read, except to undo what it sent itself.
+  ##
+  ## The flag changes under the stdout lock, and only when the sequence went out
+  ## in full, so a later writer sees the flag that matches the terminal.
+  if terminal.isSet(mode, terminal.goal(mode)):
+    return
+  let
+    stop = new(StreamStop)
+    progress = new(int)
+  var
+    sent = false
+    done = false
+  while not done:
+    withStdoutLock:
+      let on = terminal.goal(mode)
+      done = terminal.isSet(mode, on) or (terminal.cleanups != cleanups and not sent)
+      if not done:
+        let wasOff = on and mode notin terminal.unsure
+        terminal.unsure.incl mode
+        progress[] = 0
+        try:
+          let data = modeSeq(mode, on)
+          let written = await writeStreamLocked(
+            data, {}, maxBlockedWaits, stop, progress = progress
+          )
+          if written == data.len:
+            terminal.recordMode(mode, on)
+            sent = true
+          else:
+            done = not retry or stop[] != ssStalled or terminal.cleanups != cleanups
+        finally:
+          # Still off when no byte went out, so a cleanup has nothing to undo:
+          # leaving an alternate screen never entered moves the cursor. Kept for
+          # a blocking switch that came meanwhile and is to be sent again.
+          if wasOff and progress[] == 0 and
+              (terminal.goal(mode) == on or terminal.cleanups != cleanups):
+            terminal.unsure.excl mode
+
+proc settleAlternateScreenAsync(terminal: AsyncTerminal, cleanups: int) {.async.} =
+  ## Raises IOError if the alternate screen is wanted but not on at the end.
+  let on = terminal.goal(tmAlternateScreen)
+  await terminal.settleAsync(tmAlternateScreen, cleanups)
+  if on and
+      (terminal.cleanups != cleanups or not terminal.isSet(tmAlternateScreen, true)):
+    raise newException(IOError, "Could not switch to the alternate screen")
+
+proc turnOnInTurn*(terminal: AsyncTerminal, mode: TerminalMode) {.async.} =
+  ## The async enables within `withTurn`. Raises IOError only for the alternate
+  ## screen.
+  if mode == tmRawMode:
+    raise newException(ValueError, "Raw mode is toggled with enableRawMode")
+  terminal.wanted[mode] = true
+  if mode == tmHiddenCursor:
+    terminal.unsure.incl mode
+  if mode == tmAlternateScreen:
+    await terminal.settleAlternateScreenAsync(terminal.cleanups)
+  else:
+    await terminal.settleAsync(mode, terminal.cleanups)
+
+proc switchAsync(terminal: AsyncTerminal, mode: TerminalMode, on: bool) {.async.} =
+  let
+    cleanups = terminal.cleanups
+    blockingSwitches = terminal.blockingSwitches[mode]
+  terminal.withTurn:
+    if terminal.cleanups != cleanups:
+      # A cleanup while this waited for its turn turned the modes off.
+      if on and mode == tmAlternateScreen:
+        raise newException(IOError, "A cleanup came before the alternate screen")
+    else:
+      if terminal.blockingSwitches[mode] == blockingSwitches:
+        terminal.wanted[mode] = on
+      elif on and mode == tmAlternateScreen and not terminal.wanted[mode]:
+        raise newException(IOError, "The alternate screen was left meanwhile")
+      # While suspended that is all: the resume sends it.
+      if terminal.owner notin {toLending, toOther} and terminal.goal(mode) == on:
+        try:
+          if mode == tmAlternateScreen:
+            await terminal.settleAlternateScreenAsync(cleanups)
+          else:
+            await terminal.settleAsync(mode, cleanups)
+        except CatchableError as e:
+          # Cancelled or failed: the caller does not count on it any more.
+          if terminal.cleanups == cleanups and terminal.wanted[mode] == on:
+            terminal.wanted[mode] = terminal.flag(mode)
+          raise e
+
+proc owesModes*(terminal: AsyncTerminal): bool {.inline.} =
+  ## Whether `settleOwedAsync` has something to send.
+  terminal.owner == toApp and not terminal.turnTaken and
+    terminal.unsure - {tmHiddenCursor} != {}
+
+proc settleOwedAsync*(terminal: AsyncTerminal) {.async.} =
+  ## Send the switches that a blocking proc gave up on, without waiting for the
+  ## terminal to drain.
+  let cleanups = terminal.cleanups
+  terminal.withTurn:
+    for mode in TerminalMode:
+      if mode in terminal.unsure - {tmHiddenCursor} and terminal.owner == toApp and
+          terminal.cleanups == cleanups:
+        await terminal.settleAsync(mode, cleanups, maxBlockedWaits = 1, retry = false)
+
 proc enableAlternateScreenAsync*(terminal: AsyncTerminal) {.async.} =
-  ## Switch to alternate screen buffer asynchronously.
-  ## Raises IOError if the sequence cannot be written in full.
-  if not terminal.alternateScreen:
-    await writeOrRaiseAsync(AlternateScreenEnter)
-    terminal.alternateScreen = true
+  ## Switch to alternate screen buffer asynchronously, waiting as long as the
+  ## terminal does not drain. Raises IOError if the sequence cannot be written
+  ## in full, or if a cleanup or a blocking call that leaves the alternate screen
+  ## comes first.
+  await terminal.switchAsync(tmAlternateScreen, true)
 
 proc disableAlternateScreenAsync*(terminal: AsyncTerminal) {.async.} =
   ## Switch back to main screen buffer asynchronously.
-  ## Best effort - doesn't raise on error to ensure cleanup can complete.
-  if terminal.alternateScreen:
-    await tryWriteAsync(AlternateScreenExit)
-    terminal.alternateScreen = false
+  ## Best effort - doesn't raise on error. Waits as long as the terminal does not
+  ## drain, or until a cleanup starts.
+  await terminal.switchAsync(tmAlternateScreen, false)
 
 proc enableMouseAsync*(terminal: AsyncTerminal) {.async.} =
   ## Enable mouse reporting asynchronously.
-  ## Best effort - doesn't raise on error.
-  if not terminal.mouseEnabled:
-    await tryWriteAsync(enableMouseMode(MouseSGR))
-    terminal.mouseEnabled = true
+  ## Best effort - doesn't raise on error. Waits as long as the terminal does not
+  ## drain, or until a cleanup starts.
+  await terminal.switchAsync(tmMouse, true)
 
 proc disableMouseAsync*(terminal: AsyncTerminal) {.async.} =
   ## Disable mouse reporting asynchronously.
-  ## Best effort - doesn't raise on error to ensure cleanup can complete.
-  if terminal.mouseEnabled:
-    await tryWriteAsync(disableMouseMode(MouseSGR))
-    terminal.mouseEnabled = false
+  ## Best effort - doesn't raise on error. Waits as long as the terminal does not
+  ## drain, or until a cleanup starts.
+  await terminal.switchAsync(tmMouse, false)
 
 proc enableBracketedPasteAsync*(terminal: AsyncTerminal) {.async.} =
   ## Enable bracketed paste mode asynchronously.
-  ## Best effort - doesn't raise on error.
-  if not terminal.bracketedPasteEnabled:
-    await tryWriteAsync(BracketedPasteEnable)
-    terminal.bracketedPasteEnabled = true
+  ## Best effort - doesn't raise on error. Waits as long as the terminal does not
+  ## drain, or until a cleanup starts.
+  await terminal.switchAsync(tmBracketedPaste, true)
 
 proc disableBracketedPasteAsync*(terminal: AsyncTerminal) {.async.} =
   ## Disable bracketed paste mode asynchronously.
-  ## Best effort - doesn't raise on error to ensure cleanup can complete.
-  if terminal.bracketedPasteEnabled:
-    await tryWriteAsync(BracketedPasteDisable)
-    terminal.bracketedPasteEnabled = false
+  ## Best effort - doesn't raise on error. Waits as long as the terminal does not
+  ## drain, or until a cleanup starts.
+  await terminal.switchAsync(tmBracketedPaste, false)
 
 proc enableFocusEventsAsync*(terminal: AsyncTerminal) {.async.} =
   ## Enable focus event reporting asynchronously.
-  ## Best effort - doesn't raise on error.
-  if not terminal.focusEventsEnabled:
-    await tryWriteAsync(FocusEventsEnable)
-    terminal.focusEventsEnabled = true
+  ## Best effort - doesn't raise on error. Waits as long as the terminal does not
+  ## drain, or until a cleanup starts.
+  await terminal.switchAsync(tmFocusEvents, true)
 
 proc disableFocusEventsAsync*(terminal: AsyncTerminal) {.async.} =
   ## Disable focus event reporting asynchronously.
-  ## Best effort - doesn't raise on error to ensure cleanup can complete.
-  if terminal.focusEventsEnabled:
-    await tryWriteAsync(FocusEventsDisable)
-    terminal.focusEventsEnabled = false
+  ## Best effort - doesn't raise on error. Waits as long as the terminal does not
+  ## drain, or until a cleanup starts.
+  await terminal.switchAsync(tmFocusEvents, false)
 
 proc enableSyncOutputAsync*(terminal: AsyncTerminal) {.async.} =
   ## Enable synchronized output mode asynchronously.
-  ## Best effort - doesn't raise on error.
-  if not terminal.syncOutputEnabled:
-    await tryWriteAsync(SyncOutputEnable)
-    terminal.syncOutputEnabled = true
+  ## Best effort - doesn't raise on error. Waits as long as the terminal does not
+  ## drain, or until a cleanup starts.
+  await terminal.switchAsync(tmSyncOutput, true)
 
 proc disableSyncOutputAsync*(terminal: AsyncTerminal) {.async.} =
   ## Disable synchronized output mode asynchronously.
-  ## Best effort - doesn't raise on error to ensure cleanup can complete.
-  if terminal.syncOutputEnabled:
-    await tryWriteAsync(SyncOutputDisable)
-    terminal.syncOutputEnabled = false
+  ## Best effort - doesn't raise on error. Waits as long as the terminal does not
+  ## drain, or until a cleanup starts.
+  await terminal.switchAsync(tmSyncOutput, false)
 
 # Window title control
 # Trailing `await sleepMs(0)` keeps tight loops from monopolizing the event loop.
@@ -442,17 +819,22 @@ proc clearScreenAsync*(terminal: AsyncTerminal) {.async.} =
   ## Raises IOError if the clear cannot be written in full. A clear that sent
   ## nothing keeps the screen known; a partial one leaves it unknown, so the
   ## next draw is a full render. A cancel propagates and has the same effect.
+  ## Also raises IOError, writing nothing, while another program has the terminal
+  ## or when a cleanup starts before the clear goes out.
+  let
+    stop = new(StreamStop)
+    mayWrite = terminal.whileOurs(terminal.cleanups)
   withStdoutLock:
     var plan = terminal.screen.planClear(terminal.viewportSize)
     var outcome = swPartial # a cancel mid-write counts as partial
     try:
-      let written = await writeStreamLocked(plan.bytes, plan.onPartial)
+      let written = await writeStreamLocked(
+        plan.bytes, plan.onPartial, stop = stop, mayWrite = mayWrite
+      )
       outcome = outcomeOf(written, plan.bytes.len)
+      raiseIfShortWrite(written, plan.bytes.len, stop[])
     finally:
       terminal.screen.finishClear(plan, outcome)
-    if outcome != swAll:
-      raise
-        newException(IOError, "Terminal write failed (" & $plan.bytes.len & " bytes)")
   # Yield, as the other write helpers do: a clear that neither blocks nor finds
   # the lock held would otherwise never suspend.
   await sleepMs(0)
@@ -511,11 +893,7 @@ proc renderCellAsync*(cell: Cell, x, y: int) {.async.} =
 # propagates to the caller; the screen state still records the partial write.
 
 proc presentFrame(
-    terminal: AsyncTerminal,
-    buffer: Buffer,
-    cursor: CursorRequest,
-    force: bool,
-    wrap: bool,
+    terminal: AsyncTerminal, buffer: Buffer, cursor: CursorRequest, force: bool
 ): Future[Presented] {.async.} =
   ## Plan, write and record one frame of `buffer`, whose content the caller
   ## keeps (copy semantics). `force` marks the screen unknown first, so the
@@ -527,7 +905,7 @@ proc presentFrame(
   withStdoutLock:
     if force:
       terminal.screen.invalidate()
-    var plan = terminal.screen.planFrame(buffer, cursor, wrap)
+    var plan = terminal.screen.planFrame(buffer, cursor, not terminal.syncOutputEnabled)
     terminal.screen.markSent(plan)
     try:
       let written = await writeStreamLocked(plan.bytes, plan.onPartial)
@@ -544,21 +922,24 @@ proc presentFrameAdopt(
     asyncBuffer: async_buffer.AsyncBuffer,
     cursor: CursorRequest,
     force: bool,
-    wrap: bool,
 ): Future[Presented] {.async.} =
   ## `presentFrame` for the live grid of a renderer-owned `AsyncBuffer`, which
   ## the caller re-fills every frame. The frame is staged before the write (see
   ## `stage` and `finishAdopt`), so a task that mutates the grid during a
   ## flow-controlled write cannot desync `lastBuffer` from the bytes that went
-  ## out.
+  ## out. Writes nothing (`swNone`) while another program has the terminal.
   var
     outcome = swPartial # a cancel mid-write counts as a partial write
     style: CursorStyle # set under the lock
   withStdoutLock:
+    # Under the lock: a suspend can start while this waits for it.
+    if terminal.isLent:
+      return Presented(outcome: swNone, style: terminal.screen.cursorStyle)
     asyncBuffer.withBuffer:
       if force:
         terminal.screen.invalidate()
-      var plan = terminal.screen.planFrame(buffer, cursor, wrap)
+      var plan =
+        terminal.screen.planFrame(buffer, cursor, not terminal.syncOutputEnabled)
       terminal.screen.markSent(plan)
       terminal.screen.stage(plan, buffer)
       try:
@@ -581,8 +962,7 @@ proc renderAsync*(terminal: AsyncTerminal, buffer: Buffer) {.async.} =
   ## full; one that sent nothing keeps it known. The high-level `AsyncApp` render
   ## path goes through `drawWithCursorAdoptAsync`, which ignores the failure and
   ## retries instead of propagating.
-  let presented =
-    await terminal.presentFrame(buffer, noCursor, false, not terminal.syncOutputEnabled)
+  let presented = await terminal.presentFrame(buffer, noCursor, false)
   if presented.outcome != swAll:
     raise newTerminalError("Failed to render buffer: terminal write truncated")
 
@@ -595,42 +975,204 @@ proc renderFullAsync*(terminal: AsyncTerminal, buffer: Buffer) {.async.} =
   ## Low-level API: raises `TerminalError` if the frame cannot be written in full,
   ## matching the sync `renderFull`. A partial or cancelled write leaves the
   ## screen unknown.
-  let presented =
-    await terminal.presentFrame(buffer, noCursor, true, not terminal.syncOutputEnabled)
+  let presented = await terminal.presentFrame(buffer, noCursor, true)
   if presented.outcome != swAll:
     raise newTerminalError("Failed to render full buffer: terminal write truncated")
 
 # Terminal setup and cleanup
 proc cleanupAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.async.}
 
-proc placeInlineAsync(terminal: AsyncTerminal, anchor: InlineAnchor) {.async.} =
+proc storePendingInline(
+    terminal: AsyncTerminal, anchor: InlineAnchor, lines: int
+) {.inline.} =
+  terminal.pendingInlineAnchor = anchor
+  terminal.pendingInlineLines = lines
+  terminal.pendingInlineTermSize = terminal.size
+  terminal.hasPendingInline = true
+
+proc writeInlineLinesAsync(
+    terminal: AsyncTerminal,
+    lines: int,
+    cleanups: int,
+    waitOnStall: bool,
+    writtenTotal: ref int,
+): Future[void] {.async.} =
+  ## Write line feeds for an inline placement, resuming from the bytes already
+  ## sent. Adds the newlines written to `writtenTotal`, also when cancelled or
+  ## aborted; stops after a stalled try when `waitOnStall` is false.
+  let mayWrite = terminal.whileOurs(cleanups)
+  var remaining = lines
+  while remaining > 0:
+    let
+      stop = new(StreamStop)
+      progress = new(int)
+    try:
+      withStdoutLock:
+        discard await writeStreamLocked(
+          "\n".repeat(remaining),
+          {},
+          stop = stop,
+          progress = progress,
+          mayWrite = mayWrite,
+        )
+    except CatchableError as e:
+      writtenTotal[] += progress[]
+      raise e
+    writtenTotal[] += progress[]
+    remaining -= progress[]
+    if not mayWrite():
+      raise newException(TerminalAbortedError, "Inline placement was aborted")
+    if remaining > 0:
+      if stop[] != ssStalled:
+        raiseIfShortWrite(progress[], progress[] + remaining, stop[])
+      if not waitOnStall:
+        break
+
+proc placeInlineAsync(
+    terminal: AsyncTerminal, anchor: InlineAnchor, cleanups: int, waitOnStall: bool
+) {.async.} =
+  let written = new(int)
   if anchor.lines > 0:
-    await writeOrRaiseAsync("\n".repeat(anchor.lines))
+    try:
+      await terminal.writeInlineLinesAsync(anchor.lines, cleanups, waitOnStall, written)
+    except CatchableError as e:
+      if written[] < anchor.lines:
+        storePendingInline(terminal, anchor, anchor.lines - written[])
+      raise e
+  if written[] < anchor.lines:
+    storePendingInline(terminal, anchor, anchor.lines - written[])
+    raise newException(StdoutStalledError, "Inline placement stalled")
+  if terminal.cleanups != cleanups or terminal.isLent:
+    raise newException(TerminalAbortedError, "Inline placement was aborted")
+  clearPendingInline(terminal)
   terminal.screen.enterInline(anchor)
 
 proc anchorInlineAsync*(
     terminal: AsyncTerminal, reader: AsyncInputReader, height: int
 ) {.async.} =
   ## Async `Terminal.anchorInline`, reading the reply through `reader`.
+  ## Raises `IOError` if the terminal does not drain, a cleanup starts, or the
+  ## terminal is handed over meanwhile.
   terminal.inlineHeight = height
-  let reply = await reader.queryCursorPositionAsync(InlineQueryTimeoutMs)
+  let cleanups = terminal.cleanups
+  if terminal.isLent:
+    raise newException(TerminalAbortedError, "Terminal was lent")
+  let reply = await reader.queryCursorPositionOrRaiseAsync(
+    InlineQueryTimeoutMs, terminal.whileOurs(cleanups)
+  )
+  if terminal.cleanups != cleanups or terminal.isLent:
+    raise newException(TerminalAbortedError, "Inline anchor was aborted")
   terminal.cursorReplies = reply.isSome
-  await terminal.placeInlineAsync(planStart(reply, terminal.size.height, height))
+  await terminal.placeInlineAsync(
+    planStart(reply, terminal.size.height, height), cleanups, waitOnStall = true
+  )
 
 proc reanchorInlineAsync*(terminal: AsyncTerminal, reader: AsyncInputReader) {.async.} =
   ## Async `Terminal.reanchorInline`, reading the reply through `reader`.
-  let termHeight = terminal.size.height
-  if terminal.cursorReplies:
-    let reply = await reader.queryCursorPositionAsync(InlineQueryTimeoutMs)
-    terminal.cursorReplies = reply.isSome
-    if reply.isSome:
-      await terminal.placeInlineAsync(
-        planInline(reply, terminal.screen.cursorRow, termHeight, terminal.inlineHeight)
+  ## Raises IOError when the query cannot be sent, which says nothing about
+  ## whether the terminal answers.
+  let cleanups = terminal.cleanups
+  if terminal.isLent:
+    raise newException(TerminalAbortedError, "Terminal was lent")
+  try:
+    if terminal.hasPendingInline:
+      let desiredHeight = max(min(terminal.inlineHeight, terminal.size.height), 1)
+      if terminal.pendingInlineAnchor.height == desiredHeight and
+          terminal.pendingInlineTermSize == terminal.size:
+        # Another width can reflow the lines above and move the cursor.
+        let anchor = terminal.pendingInlineAnchor
+        let lines = terminal.pendingInlineLines
+        let written = new(int)
+        try:
+          await terminal.writeInlineLinesAsync(lines, cleanups, false, written)
+        except CatchableError as e:
+          terminal.pendingInlineLines = max(lines - written[], 0)
+          if terminal.pendingInlineLines == 0:
+            clearPendingInline(terminal)
+          raise e
+        terminal.pendingInlineLines = lines - written[]
+        if terminal.pendingInlineLines > 0:
+          raise newException(StdoutStalledError, "Inline placement stalled")
+        clearPendingInline(terminal)
+        if terminal.cleanups != cleanups or terminal.isLent:
+          raise newException(TerminalAbortedError, "Inline reanchor was aborted")
+        terminal.screen.enterInline(anchor)
+        return
+      clearPendingInline(terminal)
+    let termHeight = terminal.size.height
+    if terminal.cursorReplies:
+      let reply = await reader.queryCursorPositionOrRaiseAsync(
+        InlineQueryTimeoutMs, terminal.whileOurs(cleanups)
       )
-      return
-  await terminal.placeInlineAsync(
-    planBottom(terminal.screen.cursorRow, termHeight, terminal.inlineHeight)
-  )
+      if terminal.cleanups != cleanups or terminal.isLent:
+        raise newException(TerminalAbortedError, "Inline reanchor was aborted")
+      terminal.cursorReplies = reply.isSome
+      if reply.isSome:
+        await terminal.placeInlineAsync(
+          planInline(
+            reply, terminal.screen.cursorRow, termHeight, terminal.inlineHeight
+          ),
+          cleanups,
+          waitOnStall = false,
+        )
+        return
+    await terminal.placeInlineAsync(
+      planBottom(terminal.screen.cursorRow, termHeight, terminal.inlineHeight),
+      cleanups,
+      waitOnStall = false,
+    )
+  except TerminalAbortedError as e:
+    clearPendingInline(terminal)
+    raise e
+
+proc dropExitMove*(terminal: AsyncTerminal) =
+  ## Forget an exit move that did not go out: after the run, other output may
+  ## have moved the viewport.
+  discard terminal.screen.takeExitMove()
+
+proc cleanupCount*(terminal: AsyncTerminal): int {.inline.} =
+  ## Changes when a cleanup starts or ends, for `raiseIfCleanedSince`.
+  terminal.cleanups
+
+proc raiseIfCleanedSince*(terminal: AsyncTerminal, cleanups: int) =
+  ## Raises IOError if a cleanup ran after `cleanups` was read. A setup
+  ## calls it before each step: one that waited for the terminal must not go on
+  ## after the terminal was handed back.
+  if terminal.cleanups != cleanups:
+    raise newException(IOError, "A cleanup ended the terminal setup")
+
+proc setupInTurn(
+    terminal: AsyncTerminal,
+    reader: AsyncInputReader,
+    cleanups: int,
+    extraModes: set[TerminalMode] = {},
+) {.async.} =
+  terminal.raiseIfCleanedSince(cleanups)
+  terminal.reclaimForSetup()
+  clearPendingInline(terminal)
+  try:
+    await terminal.turnOnInTurn(tmAlternateScreen)
+    terminal.raiseIfCleanedSince(cleanups)
+    terminal.enableRawMode(reader)
+    # Size first: the clear records a blank screen at the current size.
+    terminal.updateSize()
+    untilSent:
+      terminal.raiseIfCleanedSince(cleanups)
+      await terminal.clearScreenAsync()
+    terminal.raiseIfCleanedSince(cleanups)
+    for mode in extraModes:
+      await terminal.turnOnInTurn(mode)
+      await sleepMs(0)
+      terminal.raiseIfCleanedSince(cleanups)
+  except CatchableError as e:
+    # Report the setup error, not a cancel from cleanup. A cleanup that ended
+    # the setup did the rollback already.
+    if terminal.cleanups == cleanups:
+      try:
+        await terminal.cleanupAsync(reader)
+      except CatchableError:
+        discard
+    raise e
 
 proc setupAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.async.} =
   ## Setup terminal for CLI mode asynchronously.
@@ -639,117 +1181,132 @@ proc setupAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.asyn
   ## effect, the applied steps are rolled back via `cleanupAsync` before the
   ## error propagates. This keeps the shell from being stranded in the
   ## alternate screen or raw mode after a failed setup.
-  try:
-    await terminal.enableAlternateScreenAsync()
-    terminal.enableRawMode(reader)
-    # Size first: the clear records a blank screen at the current size.
-    terminal.updateSize()
-    await terminal.clearScreenAsync()
-  except CatchableError as e:
-    # Report the setup error, not a cancel from cleanup.
-    try:
-      await terminal.cleanupAsync(reader)
-    except CatchableError:
-      discard
-    raise e
+  ##
+  ## Waits as long as the terminal does not drain, and for a suspend or a resume
+  ## in progress. Raises IOError if a cleanup starts meanwhile.
+  let cleanups = terminal.cleanups
+  terminal.withTurn:
+    await terminal.setupInTurn(reader, cleanups)
 
 proc setupWithHiddenCursorAsync*(
     terminal: AsyncTerminal, reader: AsyncInputReader = nil
 ) {.async.} =
   ## Setup terminal for CLI mode with cursor hidden asynchronously
-  await terminal.setupAsync(reader)
-  await hideCursorAsync()
+  let cleanups = terminal.cleanups
+  terminal.withTurn:
+    await terminal.setupInTurn(reader, cleanups, {tmHiddenCursor})
 
 proc setupWithMouseAsync*(
     terminal: AsyncTerminal, reader: AsyncInputReader = nil
 ) {.async.} =
   ## Setup terminal for CLI mode with mouse support asynchronously
-  await terminal.setupAsync(reader)
-  await terminal.enableMouseAsync()
+  let cleanups = terminal.cleanups
+  terminal.withTurn:
+    await terminal.setupInTurn(reader, cleanups, {tmMouse})
 
 proc setupWithPasteAsync*(
     terminal: AsyncTerminal, reader: AsyncInputReader = nil
 ) {.async.} =
   ## Setup terminal for CLI mode with bracketed paste support asynchronously
-  await terminal.setupAsync(reader)
-  await terminal.enableBracketedPasteAsync()
+  let cleanups = terminal.cleanups
+  terminal.withTurn:
+    await terminal.setupInTurn(reader, cleanups, {tmBracketedPaste})
 
 proc setupWithMouseAndPasteAsync*(
     terminal: AsyncTerminal, reader: AsyncInputReader = nil
 ) {.async.} =
   ## Setup terminal for CLI mode with mouse and bracketed paste support asynchronously
-  await terminal.setupAsync(reader)
-  await terminal.enableMouseAsync()
-  await terminal.enableBracketedPasteAsync()
+  let cleanups = terminal.cleanups
+  terminal.withTurn:
+    await terminal.setupInTurn(reader, cleanups, {tmMouse, tmBracketedPaste})
 
-proc writeCursorResetAsync(terminal: AsyncTerminal) {.async.} =
-  ## Frames mark their style before the write, so nothing owed means no wait
-  ## behind a frame in flight.
+proc writeCursorResetAsync(
+    terminal: AsyncTerminal,
+    maxBlockedWaits = WriteMaxBlockedWaits,
+    stop: ref StreamStop = nil,
+): Future[bool] {.async.} =
+  ## Returns whether nothing is owed any more. Frames mark their style before
+  ## the write, so nothing owed means no wait behind a frame in flight.
   if terminal.screen.cursorReset().len == 0:
     terminal.screen.recordCursorReset(swAll)
-    return
+    return true
   var outcome = swPartial # a cancel mid-write leaves the reset owed
   withStdoutLock:
     let bytes = terminal.screen.cursorReset()
     try:
-      outcome = outcomeOf(await writeStreamLocked(bytes, {}), bytes.len)
+      let written = await writeStreamLocked(bytes, {}, maxBlockedWaits, stop)
+      outcome = outcomeOf(written, bytes.len)
     finally:
       terminal.screen.recordCursorReset(outcome)
+  return outcome == swAll
 
-proc runDisableSequence(terminal: AsyncTerminal, reader: AsyncInputReader = nil) =
-  ## LIFO disable sequence shared by the sync `cleanup`. A mode added here
-  ## belongs in `EmergencyResetSeq` too.
+proc runDisableSequence(
+    terminal: AsyncTerminal, reader: AsyncInputReader, budget: var WriteBudget
+) =
+  ## LIFO disable sequence of the sync `cleanup`. A mode added here belongs in
+  ## `EmergencyResetSeq` too. Goes by what the terminal has, also while
+  ## suspended.
   ##
   ## Each step is guarded individually so one failure cannot skip the rest. The
-  ## current disable procs are all best-effort and do not raise, but the guard is
-  ## kept defensively so a future change to a disable step (or an unexpected
-  ## exception from a system call) cannot abort the rest of cleanup.
-  template guard(body: untyped) =
+  ## steps are all best-effort and do not raise, but the guard is kept
+  ## defensively so a future change to one (or an unexpected exception from a
+  ## system call) cannot abort the rest of cleanup.
+  for mode in countdown(tmSyncOutput, tmAlternateScreen):
     try:
-      body
+      if mode == tmRawMode:
+        terminal.unsetRawMode(reader)
+      else:
+        if not terminal.sendBlocking(
+          mode, false, takeLock = false, maxBlockedWaits = budget.maxBlockedWaits
+        ):
+          budget.degradeWriteBudget()
     except CatchableError:
       discard
-
-  guard:
-    terminal.disableSyncOutput()
-  guard:
-    terminal.disableFocusEvents()
-  guard:
-    terminal.disableBracketedPaste()
-  guard:
-    terminal.disableMouse()
-  guard:
-    terminal.disableRawMode(reader)
-  guard:
-    terminal.disableAlternateScreen()
 
 proc cleanup*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) =
   ## Synchronous cleanup variant for a crash hook or an unhandled-exception
   ## hook, where the event loop is unavailable.
   ##
   ## Mirrors `cleanupAsync` but uses blocking writes. Uses the sync
-  ## `runDisableSequence`. `tryWriteBlocking` is best-effort and never raises,
-  ## so no `try/except` is needed around the cursor restore. The first write
-  ## sends the reset a cut frame needs, so nothing has to be prepended here.
+  ## `runDisableSequence` and one shared wait budget across its steps. The
+  ## blocking writes are best-effort and never raise, so no `try/except` is
+  ## needed around the cursor restore. The first write sends the reset a cut
+  ## frame needs, so nothing has to be prepended here.
   ##
   ## A signal handler must use `emergencyRestore` instead: it writes straight to
   ## the fd, which a signal handler needs. See `Terminal.emergencyRestore`.
-  tryWriteBlocking(terminal.screen.takeExitMove())
-  terminal.screen.writeCursorReset(writeStdoutBlocking(bytes))
-  tryWriteBlocking(ShowCursorSeq)
-  runDisableSequence(terminal, reader)
+  inc terminal.cleanups
+  abortWaitingWrite()
+  terminal.wantAllOff()
+  clearPendingInline(terminal)
+  # A frame waiting mid-write has not marked the reset it needs yet.
+  if isStdoutLocked():
+    setPendingReset({srAbort, srOsc8, srSgr, srSyncEnd})
+  var budget = initWriteBudget()
+  let exitMove = terminal.screen.takeExitMove()
+  if not tryWriteOkBlocking(exitMove, budget.maxBlockedWaits):
+    terminal.screen.rearmExitMove()
+    budget.degradeWriteBudget()
+  let resetBytes = terminal.screen.cursorReset()
+  let resetWritten = writeStdoutBlocking(resetBytes, budget.maxBlockedWaits)
+  terminal.screen.recordCursorReset(outcomeOf(resetWritten, resetBytes.len))
+  budget.noteWrite(resetWritten, resetBytes.len)
+  terminal.unsure.incl tmHiddenCursor
+  if not terminal.sendBlocking(
+    tmHiddenCursor, false, takeLock = false, maxBlockedWaits = budget.maxBlockedWaits
+  ):
+    budget.degradeWriteBudget()
+  runDisableSequence(terminal, reader, budget)
 
 proc clearModeFlags(terminal: AsyncTerminal) =
   ## Mark the modes `EmergencyResetSeq` turns off as disabled.
-  terminal.syncOutputEnabled = false
-  terminal.focusEventsEnabled = false
-  terminal.bracketedPasteEnabled = false
-  terminal.mouseEnabled = false
+  for mode in tmMouse .. tmHiddenCursor:
+    terminal.recordMode(mode, false)
 
 proc disableRawModeQuietly(terminal: AsyncTerminal, reader: AsyncInputReader) =
-  # disableRawMode can raise from its celinaDebug stderr warnings.
+  # unsetRawMode can raise from its celinaDebug stderr warnings.
   try:
-    terminal.disableRawMode(reader)
+    terminal.unsetRawMode(reader)
   except CatchableError:
     discard
 
@@ -763,19 +1320,30 @@ proc emergencyRestore*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) 
   ## alternate screen. A mode flag is cleared only once its disable went out
   ## in full, so a later cleanup retries a failed one. The screen is marked
   ## unknown, so a caller that keeps drawing after this redraws in full. Never
-  ## raises. The alternate-screen exit starts with its own abort.
+  ## raises. The alternate-screen exit starts with its own abort. As with
+  ## `cleanup`, a setup, suspend, resume or mode switch still waiting ends.
+  inc terminal.cleanups
+  abortWaitingWrite()
+  terminal.wantAllOff()
+  clearPendingInline(terminal)
   terminal.screen.invalidate()
-  let fd = cint(STDOUT_FILENO)
-  if writeAllBlocking(fd, EmergencyResetSeq) == EmergencyResetSeq.len:
+  terminal.unsure.incl tmHiddenCursor
+  let fd = streamFd()
+  if writeAllBlocking(fd, EmergencyResetSeq, makeNonBlocking = true) ==
+      EmergencyResetSeq.len:
     terminal.clearModeFlags()
     if terminal.screen.cursorResetOwed:
       terminal.screen.recordCursorReset(
-        outcomeOf(writeAllBlocking(fd, CursorStyleDefault), CursorStyleDefault.len)
+        outcomeOf(
+          writeAllBlocking(fd, CursorStyleDefault, makeNonBlocking = true),
+          CursorStyleDefault.len,
+        )
       )
   terminal.disableRawModeQuietly(reader)
-  if terminal.alternateScreen:
-    if writeAllBlocking(fd, AbortedAltScreenTail) == AbortedAltScreenTail.len:
-      terminal.alternateScreen = false
+  if not terminal.isSet(tmAlternateScreen, false):
+    if writeAllBlocking(fd, AbortedAltScreenTail, makeNonBlocking = true) ==
+        AbortedAltScreenTail.len:
+      terminal.recordMode(tmAlternateScreen, false)
 
 when hasChronos:
   proc emergencyRestoreAsync(
@@ -784,26 +1352,36 @@ when hasChronos:
     ## `emergencyRestore` through the async stdout lock, for a cancelled
     ## `cleanupAsync`. Like the blocking twin it marks the screen unknown, so a
     ## caller that keeps drawing after this redraws in full — it matters most
-    ## here, where the alternate screen is left. Never raises.
+    ## here, where the alternate screen is left. Waits one budget at most, as
+    ## `cleanupStepsAsync` does. Never raises.
+    clearPendingInline(terminal)
     terminal.screen.invalidate()
+    terminal.unsure.incl tmHiddenCursor
+    var waits = 1
     try:
       if (await writeStdoutAsync(EmergencyResetSeq)) == EmergencyResetSeq.len:
         terminal.clearModeFlags()
-        await terminal.writeCursorResetAsync()
+        if await terminal.writeCursorResetAsync():
+          waits = WriteMaxBlockedWaits
     except CatchableError:
       discard
     terminal.disableRawModeQuietly(reader)
     # Rechecked: a blocking fallback in `cleanupAsync` may have left it already.
-    if terminal.alternateScreen:
+    if not terminal.isSet(tmAlternateScreen, false):
       try:
-        if (await writeStdoutAsync(EmergencyAltScreenTail)) == EmergencyAltScreenTail.len:
-          terminal.alternateScreen = false
+        if (await writeStdoutAsync(EmergencyAltScreenTail, waits)) ==
+            EmergencyAltScreenTail.len:
+          terminal.recordMode(tmAlternateScreen, false)
       except CatchableError:
         discard
 
 proc cleanupStepsAsync(terminal: AsyncTerminal, reader: AsyncInputReader) {.async.} =
   ## The ordered steps of `cleanupAsync`. Each is guarded so a failure cannot
-  ## skip the rest; only `CancelledError` propagates.
+  ## skip the rest; only `CancelledError` propagates. Once a write gives up, the
+  ## later ones are tried once without waiting, so a stalled terminal holds up
+  ## the exit for one wait budget, not one per step.
+  var budget = initWriteBudget()
+
   template step(body: untyped) =
     try:
       body
@@ -812,24 +1390,37 @@ proc cleanupStepsAsync(terminal: AsyncTerminal, reader: AsyncInputReader) {.asyn
     except CatchableError:
       discard
 
+  template send(data: string, onSent: untyped) =
+    let bytes = data
+    if (await writeStdoutAsync(bytes, budget.maxBlockedWaits)) == bytes.len:
+      onSent
+    else:
+      budget.degradeWriteBudget()
+
   step:
-    await tryWriteAsync(terminal.screen.takeExitMove())
+    let exitMove = terminal.screen.takeExitMove()
+    var sent = false
+    try:
+      send(exitMove):
+        sent = true
+    finally:
+      if not sent:
+        terminal.screen.rearmExitMove()
   step:
-    await terminal.writeCursorResetAsync()
+    if not await terminal.writeCursorResetAsync(budget.maxBlockedWaits):
+      budget.degradeWriteBudget()
   step:
-    await showCursorAsync()
-  step:
-    await terminal.disableSyncOutputAsync()
-  step:
-    await terminal.disableFocusEventsAsync()
-  step:
-    await terminal.disableBracketedPasteAsync()
-  step:
-    await terminal.disableMouseAsync()
-  step:
-    terminal.disableRawMode(reader)
-  step:
-    await terminal.disableAlternateScreenAsync()
+    terminal.unsure.incl tmHiddenCursor
+    send(ShowCursorSeq):
+      terminal.recordMode(tmHiddenCursor, false)
+  for mode in countdown(tmSyncOutput, tmAlternateScreen):
+    step:
+      if mode == tmRawMode:
+        terminal.unsetRawMode(reader)
+      elif not terminal.isSet(mode, false):
+        terminal.unsure.incl mode
+        send(modeSeq(mode, false)):
+          terminal.recordMode(mode, false)
 
 proc cleanupAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.async.} =
   ## Cleanup and restore terminal asynchronously.
@@ -844,31 +1435,63 @@ proc cleanupAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.as
   ##
   ## Raises only on cancellation. A chronos cancel replaces the remaining
   ## steps with the emergency reset, then re-raises. A second cancel during
-  ## that reset falls back to a blocking write (up to ~2s, bypassing the
-  ## stdout lock), since the caller may exit before a background reset runs.
+  ## that reset falls back to blocking writes (up to ~2s each, for the modes and
+  ## for the alternate screen, bypassing the stdout lock), since the caller may exit
+  ## before a background reset runs.
 
-  # A cleanup ends a suspend too: a later resume must not set the modes again.
-  terminal.suspendState.isSuspended = false
-  when hasChronos:
-    try:
-      await cleanupStepsAsync(terminal, reader)
-    except CancelledError as e:
-      let restore = terminal.emergencyRestoreAsync(reader)
+  terminal.beginCleanup()
+  terminal.wantAllOff()
+  clearPendingInline(terminal)
+  try:
+    when hasChronos:
       try:
-        await restore.join()
-      except CancelledError:
-        restore.cancelSoon()
-        terminal.emergencyRestore(reader)
-      raise e
-  else:
-    await cleanupStepsAsync(terminal, reader)
+        await cleanupStepsAsync(terminal, reader)
+      except CancelledError as e:
+        let restore = terminal.emergencyRestoreAsync(reader)
+        try:
+          await restore.join()
+        except CancelledError:
+          restore.cancelSoon()
+          terminal.emergencyRestore(reader)
+        raise e
+    else:
+      await cleanupStepsAsync(terminal, reader)
+  finally:
+    terminal.endCleanup()
 
   # AsyncFD cleanup is handled automatically by Chronos
   # No manual unregistration needed
 
-proc isSuspended*(terminal: AsyncTerminal): bool {.inline.} =
-  ## Check if terminal is currently suspended
-  terminal.suspendState.isSuspended
+proc suspendInTurn(
+    terminal: AsyncTerminal, reader: AsyncInputReader, cleanups: int
+) {.async.} =
+  # Another program gets the terminal, so whatever it does with it is not
+  # `lastBuffer`.
+  clearPendingInline(terminal)
+  terminal.screen.invalidate()
+  # Before the first wait: a cleanup that comes meanwhile records the cursor.
+  terminal.unsure.incl tmHiddenCursor
+
+  # Return to shell mode. A mode added here belongs in `EmergencyResetSeq` too.
+  # The first write sends the reset a cut frame needs, so nothing is prepended.
+  let stop = new(StreamStop)
+  while not (await terminal.writeCursorResetAsync(stop = stop)):
+    if stop[] != ssStalled or terminal.cleanups != cleanups:
+      break
+  for mode in countdown(TerminalMode.high, TerminalMode.low):
+    if terminal.cleanups != cleanups:
+      return # The cleanup does the rest.
+    if mode == tmRawMode:
+      terminal.unsetRawMode(reader)
+    else:
+      await terminal.settleAsync(mode, cleanups)
+    if mode == tmHiddenCursor:
+      await sleepMs(0) # other tasks run even when nothing blocks
+
+proc raiseIfModesLeft(terminal: AsyncTerminal) =
+  for mode in TerminalMode:
+    if mode != tmRawMode and not terminal.isSet(mode, false):
+      raise newException(IOError, "The cleanup could not turn off all modes")
 
 proc suspendAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.async.} =
   ## Suspend terminal to return to shell mode temporarily
@@ -876,61 +1499,54 @@ proc suspendAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.as
   ## Saves current terminal state and restores normal shell mode.
   ## Use `resumeAsync()` to return to program mode.
   ##
+  ## Waits, yielding, while the terminal does not drain, so that the other
+  ## program does not start in the alternate screen or with a mode still on. A
+  ## setup, suspend, resume or async mode switch still in progress finishes
+  ## first. When a cleanup overtakes it, it returns once that is done, since a
+  ## cleanup returns to shell mode as well, but raises `IOError` when the cleanup
+  ## gave up and left a mode on or the cursor hidden: the terminal does not count
+  ## as suspended then. A mode switched while suspended changes at the resume.
+  ## After a cancel some modes may be off already: the terminal counts as
+  ## suspended then, so call `resumeAsync` or this again.
+  ##
   ## Example:
   ## ```nim
   ## await terminal.suspendAsync()
   ## discard execShellCmd("ls ./")
   ## await terminal.resumeAsync()
   ## ```
-  if terminal.isSuspended:
-    return # Already suspended
+  let cleanups = terminal.cleanups
+  terminal.withTurn:
+    if terminal.owner notin {toOther, toReturning}:
+      if terminal.cleanups == cleanups:
+        # The resume hides the cursor, unless a cleanup comes first.
+        terminal.wanted[tmHiddenCursor] = true
+      # First, so an app tick between the steps does not draw over them.
+      terminal.owner = toLending
+      var done = false
+      try:
+        # A cleanup while this waited for its turn did the work already.
+        if terminal.cleanups == cleanups:
+          await terminal.suspendInTurn(reader, cleanups)
+          while terminal.cleaning > 0:
+            await terminal.waitForCleanup()
+        if terminal.cleanups != cleanups:
+          terminal.raiseIfModesLeft()
+        done = true
+      finally:
+        # Not when the run ended meanwhile (`reclaim`).
+        if terminal.owner == toLending:
+          terminal.owner =
+            if done:
+              toOther
+            elif terminal.cleanups == cleanups:
+              toUnsettled
+            else:
+              toApp
 
-  # Another program gets the terminal, so whatever it does with it is not
-  # `lastBuffer`.
-  terminal.screen.invalidate()
-
-  # Save current state
-  saveSuspendState(terminal)
-
-  # Return to shell mode. A mode added here belongs in `EmergencyResetSeq` too.
-  # The first write sends the reset a cut frame needs, so nothing is prepended.
-  await terminal.writeCursorResetAsync()
-  await showCursorAsync()
-  await terminal.disableSyncOutputAsync()
-  await terminal.disableFocusEventsAsync()
-  await terminal.disableBracketedPasteAsync()
-  await terminal.disableMouseAsync()
-  terminal.disableRawMode(reader)
-  await terminal.disableAlternateScreenAsync()
-
-  terminal.suspendState.isSuspended = true
-
-proc restoreSuspendedFeaturesAsync(terminal: AsyncTerminal) {.async.} =
-  ## Restore terminal features from suspend state asynchronously.
-  ## Async twin of the shared `restoreSuspendedFeatures` template.
-  if terminal.suspendState.suspendedAlternateScreen:
-    await terminal.enableAlternateScreenAsync()
-  if terminal.suspendState.suspendedRawMode:
-    terminal.enableRawMode()
-  if terminal.suspendState.suspendedMouseEnabled:
-    await terminal.enableMouseAsync()
-  if terminal.suspendState.suspendedBracketedPaste:
-    await terminal.enableBracketedPasteAsync()
-  if terminal.suspendState.suspendedFocusEvents:
-    await terminal.enableFocusEventsAsync()
-  if terminal.suspendState.suspendedSyncOutput:
-    await terminal.enableSyncOutputAsync()
-
-proc resumeAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.async.} =
-  ## Resume terminal after suspend, restoring program mode
-  ##
-  ## Restores terminal state that was saved by `suspendAsync()`. The screen is
-  ## marked unknown here, so the next `drawAsync` is a full redraw; no `force`
-  ## needed.
-  ##
-  ## When `reader` is non-nil, drops any UTF-8 resync byte that may have
-  ## accumulated during suspend, mirroring the `enableRawMode(reader)`
-  ## contract so the pending-byte invariant survives the round trip.
+proc resumeInTurn*(terminal: AsyncTerminal, reader: AsyncInputReader) {.async.} =
+  ## `resumeAsync` within `withTurn`. Turns on only the modes asked for since the
+  ## last cleanup.
   if not terminal.isSuspended:
     return # Not suspended
 
@@ -948,17 +1564,58 @@ proc resumeAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.asy
   # nothing else restores the attributes, and the next frame is not guaranteed.
   setPendingReset({srAbort, srOsc8, srSgr, srSyncEnd})
 
-  # Restore saved state. `restoreSuspendedFeaturesAsync` is the async twin of
-  # the shared `restoreSuspendedFeatures` template; it cannot thread the reader
-  # through its internal `enableRawMode()` call — that call clears no pending
-  # byte. We compensate by clearing explicitly here; if the template ever starts
-  # forwarding a reader, this fallback becomes a harmless double-clear.
-  await restoreSuspendedFeaturesAsync(terminal)
-  if not reader.isNil:
-    reader.clearPendingByteAsync()
-  await hideCursorAsync()
+  # Send a mode again whose flag is still set because its disable in
+  # `suspendAsync` failed: the other program may have turned it off since. The
+  # other wanted modes are sent anyway, and stay known to be off until then.
+  for mode in TerminalMode:
+    if mode != tmRawMode and terminal.flag(mode):
+      terminal.unsure.incl mode
 
-  terminal.suspendState.isSuspended = false
+  let cleanups = terminal.cleanups
+  terminal.owner = toReturning
+  var done = false
+  try:
+    for mode in TerminalMode:
+      if terminal.cleanups != cleanups:
+        break
+      case mode
+      of tmAlternateScreen:
+        try:
+          await terminal.settleAlternateScreenAsync(cleanups)
+        except IOError as e:
+          # Not when a blocking switch left it meanwhile.
+          if terminal.cleanups == cleanups and terminal.goal(mode):
+            raise e
+      of tmRawMode:
+        if terminal.wanted[mode]:
+          terminal.setRawMode(nil)
+        else:
+          terminal.unsetRawMode(nil)
+      else:
+        await terminal.settleAsync(mode, cleanups)
+    await sleepMs(0)
+    done = true
+    # Not cleared by the `setRawMode` above, which gets no reader.
+    if not reader.isNil:
+      reader.clearPendingByteAsync()
+  finally:
+    # A failed resume can be tried again, unless a cleanup came in between.
+    if terminal.owner == toReturning:
+      terminal.owner = if done or terminal.cleanups != cleanups: toApp else: toUnsettled
+
+proc resumeAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.async.} =
+  ## Resume terminal after suspend, restoring program mode
+  ##
+  ## Restores terminal state that was saved by `suspendAsync()`. The screen is
+  ## marked unknown here, so the next `drawAsync` is a full redraw; no `force`
+  ## needed. A suspend still in progress finishes first. After a cleanup the
+  ## modes stay off, except those switched on after it.
+  ##
+  ## When `reader` is non-nil, drops any UTF-8 resync byte that may have
+  ## accumulated during suspend, mirroring the `enableRawMode(reader)`
+  ## contract so the pending-byte invariant survives the round trip.
+  terminal.withTurn:
+    await terminal.resumeInTurn(reader)
 
 # High-level async rendering interface
 #
@@ -980,8 +1637,7 @@ proc drawAsync*(
   ##
   ## Raises `TerminalError` if the frame cannot be written in full, as
   ## `renderAsync` does (unlike `drawWithCursorAsync`, which ignores it).
-  let presented =
-    await terminal.presentFrame(buffer, noCursor, force, not terminal.syncOutputEnabled)
+  let presented = await terminal.presentFrame(buffer, noCursor, force)
   if presented.outcome != swAll:
     raise newTerminalError("Failed to draw buffer: terminal write truncated")
 
@@ -1024,10 +1680,7 @@ proc drawWithCursorAsync*(
   ## A chronos cancel is not a hiccup: it propagates, so a `cancelAndWait`
   ## shutdown sees it, and the screen state records the partial write.
   let presented = await terminal.presentFrame(
-    buffer,
-    cursorRequest(cursorX, cursorY, cursorVisible, cursorStyle),
-    force,
-    not terminal.syncOutputEnabled,
+    buffer, cursorRequest(cursorX, cursorY, cursorVisible, cursorStyle), force
   )
   when defined(celinaDebug):
     if presented.outcome == swPartial:
@@ -1047,13 +1700,10 @@ proc presentWithCursorAdoptAsync*(
   ## for a loop that draws only on request and has to ask again after a cut
   ## frame.
   let presented = await terminal.presentFrameAdopt(
-    asyncBuffer,
-    cursorRequest(cursorX, cursorY, cursorVisible, cursorStyle),
-    force,
-    not terminal.syncOutputEnabled,
+    asyncBuffer, cursorRequest(cursorX, cursorY, cursorVisible, cursorStyle), force
   )
   when defined(celinaDebug):
-    if presented.outcome != swAll:
+    if presented.outcome == swPartial:
       stderr.writeLine("Warning: drawWithCursorAdoptAsync() left the screen unknown")
   return presented.outcome
 
@@ -1080,6 +1730,7 @@ proc drawWithCursorAdoptAsync*(
   ## flow-controlled write cannot desync `lastBuffer` from the bytes actually
   ## emitted. A write that did not go out in full hands a swap back (unless
   ## `asyncBuffer` was resized meanwhile) and makes the next frame a full render.
+  ## Writes nothing while another program has the terminal.
   discard await terminal.presentWithCursorAdoptAsync(
     asyncBuffer, cursorX, cursorY, cursorVisible, cursorStyle, force
   )
@@ -1102,7 +1753,6 @@ proc drawWithCursorAsync*(
     buffer,
     cursorRequest(cursorX, cursorY, cursorVisible, cursorStyle, some(lastCursorStyle)),
     force,
-    not terminal.syncOutputEnabled,
   )
   when defined(celinaDebug):
     if presented.outcome == swPartial:
@@ -1126,10 +1776,9 @@ proc drawWithCursorAdoptAsync*(
     asyncBuffer,
     cursorRequest(cursorX, cursorY, cursorVisible, cursorStyle, some(lastCursorStyle)),
     force,
-    not terminal.syncOutputEnabled,
   )
   when defined(celinaDebug):
-    if presented.outcome != swAll:
+    if presented.outcome == swPartial:
       stderr.writeLine("Warning: drawWithCursorAdoptAsync() left the screen unknown")
   presented.style
 
@@ -1142,8 +1791,11 @@ proc presentWithCursorAdopt*(
     force: bool = false,
 ): Option[StreamWrite] =
   ## Blocking `presentWithCursorAdoptAsync`, for code that cannot await. None,
-  ## writing nothing, while another writer holds the stdout lock. The write
-  ## blocks, so the frame is adopted after it rather than staged.
+  ## writing nothing, while another writer holds the stdout lock or another
+  ## program has the terminal. The write blocks, so the frame is adopted after it
+  ## rather than staged.
+  if terminal.isLent:
+    return none(StreamWrite)
   var outcome = swNone
   let locked = withStdoutLockNow:
     asyncBuffer.withBuffer:
@@ -1155,10 +1807,11 @@ proc presentWithCursorAdopt*(
         not terminal.syncOutputEnabled,
       )
       terminal.screen.markSent(plan)
-      outcome = outcomeOf(writeStream(plan.bytes, plan.onPartial), plan.bytes.len)
+      let written = writeStream(plan.bytes, plan.onPartial, makeNonBlocking = true)
+      outcome = outcomeOf(written, plan.bytes.len)
       terminal.screen.finishAdopt(plan, buffer, outcome)
       when defined(celinaDebug):
-        if outcome != swAll:
+        if outcome == swPartial:
           stderr.writeLine("Warning: drawWithCursorAdopt() left the screen unknown")
   if locked:
     some(outcome)
@@ -1174,8 +1827,9 @@ proc drawWithCursorAdopt*(
     force: bool = false,
 ): bool =
   ## Blocking `drawWithCursorAdoptAsync`, for code that cannot await. Returns
-  ## false, writing nothing, while another writer holds the stdout lock. The
-  ## write blocks, so the frame is adopted after it rather than staged.
+  ## false, writing nothing, while another writer holds the stdout lock or another
+  ## program has the terminal. The write blocks, so the frame is adopted after it
+  ## rather than staged.
   terminal.presentWithCursorAdopt(
     asyncBuffer, cursorX, cursorY, cursorVisible, cursorStyle, force
   ).isSome

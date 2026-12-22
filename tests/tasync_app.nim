@@ -1123,7 +1123,10 @@ when hasAsyncSupport:
       test "emergencyRestore falls back to the flag-gated cleanup while suspended":
         let app = newAsyncApp()
         app.terminalActive = true
-        app.terminal.suspendState.isSuspended = true
+        discard captureStdout(
+          proc() =
+            waitFor app.suspendAsync()
+        )
         let output = captureStdout(
           proc() =
             app.emergencyRestore()
@@ -2200,7 +2203,7 @@ when hasAsyncSupport:
           withStdinInput(input, run)
           check seen[] == Seen(ticks: 1)[]
 
-      test "a resume during a suspend does not let the loop draw":
+      test "a resume during a suspend runs after it":
         let seen = Seen()
         let app = watchedApp(seen)
         proc run() =
@@ -2209,14 +2212,42 @@ when hasAsyncSupport:
               app.withReader:
                 let suspend = app.suspendAsync()
                 check not suspend.finished
-                waitFor app.resumeAsync()
+                let resume = app.resumeAsync()
+                check app.terminal.isLent
                 waitFor suspend
-                check app.isSuspended
+                waitFor resume
+                check not app.isSuspended
                 check waitFor app.tickAsync()
           )
 
         withStdinInput("a", run)
-        check seen[] == Seen(ticks: 1)[]
+        check seen.keys == "a"
+
+      test "a resume after restoreTerminal gives the terminal back to the loop":
+        for emergency in [false, true]:
+          checkpoint "emergency: " & $emergency
+          let seen = Seen()
+          let app = watchedApp(seen)
+          app.terminalActive = true
+          proc run() =
+            discard captureStdout(
+              proc() =
+                app.withReader:
+                  waitFor app.suspendAsync()
+                  if emergency:
+                    app.emergencyRestore()
+                  else:
+                    app.restoreTerminal()
+                  check app.isSuspended
+                  check waitFor app.tickAsync()
+                  check seen[] == Seen(ticks: 1)[]
+                  waitFor app.resumeAsync()
+                  check not app.isSuspended
+                  check waitFor app.tickAsync()
+            )
+
+          withStdinInput("a", run)
+          check seen.keys == "a"
 
       test "a handler that suspends keeps the later events for the resume":
         let seen = Seen(suspendOn: "a")
@@ -2325,10 +2356,145 @@ when hasAsyncSupport:
         withStdinInput("a", run)
         check keys == 1
 
+      test "an inline app draws nothing while a resize is owed":
+        let app = newAsyncApp(
+          AppConfig(targetFps: 60).withViewport(Viewport(kind: vkInline, height: 2))
+        )
+        var renders = 0
+        app.onRenderAsync proc(buffer: var Buffer, app: AsyncApp) =
+          inc renders
+        discard captureStdout(
+          proc() =
+            app.resizeOwed = true
+            app.state.running = true
+            app.state.renderRequest = false
+            waitFor app.renderFrameAsync()
+            check app.renderRequested()
+            check not app.renderNow()
+            check renders == 0
+            app.resizeOwed = false
+            waitFor app.renderFrameAsync()
+        )
+        app.state.running = false
+        check renders == 1
+
+      test "an exit move that did not go out is dropped with the run":
+        let app = newAsyncApp(
+          AppConfig(targetFps: 60).withViewport(Viewport(kind: vkInline, height: 2))
+        )
+        let saved = dup(STDOUT_FILENO)
+        app.onRenderAsync proc(buffer: var Buffer, app: AsyncApp) =
+          let readOnly = open("/dev/null", O_RDONLY)
+          discard dup2(readOnly, STDOUT_FILENO)
+          discard close(readOnly)
+          app.quit()
+        try:
+          withStdinInput(
+            "",
+            proc() =
+              waitFor app.runAsync()
+            ,
+          )
+        finally:
+          discard dup2(saved, STDOUT_FILENO)
+          discard close(saved)
+        let output = captureStdout(
+          proc() =
+            app.restoreTerminal()
+        )
+        check ShowCursorSeq in output
+        check "\r\n" notin output
+
+      test "a resize whose clear stalls is redone without a second event":
+        let seen = Seen()
+        let app = watchedApp(seen)
+        var owed, running = false
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            app.withReader:
+              app.state.resizeState = initResizeState(1, 1)
+              stallPty()
+              armWatchdog("a resize on a stalled tty", 30000)
+              running = waitFor app.tickAsync()
+              owed = app.resizeOwed
+              drainPty(master, output)
+              output = ""
+              discard waitFor app.tickAsync()
+              disarmWatchdog(),
+        )
+        if not ran:
+          skip()
+        else:
+          check running
+          check owed
+          check not app.resizeOwed
+          check seen.resizes == 1
+          check ClearScreenSeq in output
+
+      test "an inline resize redone at another height is reported again":
+        var heights: seq[int]
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let app = newAsyncApp(
+              AppConfig(targetFps: 60).withViewport(
+                Viewport(kind: vkInline, height: 10)
+              )
+            )
+            app.onEventAsync proc(
+                event: Event, app: AsyncApp
+            ): Future[EventResult] {.async.} =
+              if event.kind == Resize:
+                {.cast(gcsafe).}:
+                  heights.add app.terminal.viewportSize.height
+              return erContinue
+            app.withReader:
+              typeInto(master, "\e[1;1R")
+              waitFor app.setupAsync()
+              resizePty(master, 20, 5)
+              stallPty()
+              armWatchdog("an inline resize on a stalled tty", 30000)
+              discard waitFor app.tickAsync()
+              drainPty(master, output)
+              typeInto(master, "\e[1;1R")
+              discard waitFor app.tickAsync()
+              discard waitFor app.tickAsync()
+              disarmWatchdog()
+              waitFor app.cleanupAsync()
+          ,
+        )
+        if not ran:
+          skip()
+        else:
+          check heights == @[10, 5]
+
+      test "a resize on a stdout that is gone raises":
+        let app = watchedApp(Seen())
+        proc run() =
+          app.withReader:
+            app.state.resizeState = initResizeState(1, 1)
+            withFailingStdout(
+              proc() =
+                expect IOError:
+                  discard waitFor app.tickAsync()
+            )
+
+        withStdinInput("", run)
+
       test "a failed resume leaves the loop running and can be retried":
         let seen = Seen()
         let app = watchedApp(seen)
-        app.terminal.alternateScreen = true
+        discard captureStdout(
+          proc() =
+            app.terminal.enableAlternateScreen()
+        )
         var failed = false
         proc run() =
           discard captureStdout(
@@ -2351,9 +2517,16 @@ when hasAsyncSupport:
                 check waitFor app.tickAsync()
                 check seen.keys == "a"
                 check seen.renders == 1
+                # The loop has the terminal: sent now, and kept by the retry.
+                app.enableMouse()
+                check app.terminal.mouseEnabled
+                waitFor app.terminal.enableFocusEventsAsync()
+                check app.terminal.focusEventsEnabled
                 waitFor app.resumeAsync()
                 check not app.isSuspended
                 check app.terminal.alternateScreen
+                check app.terminal.mouseEnabled
+                check app.terminal.focusEventsEnabled
           )
 
         withStdinInput("a", run)
@@ -2385,6 +2558,199 @@ when hasAsyncSupport:
           skip()
         else:
           check renders == 0
+
+    suite "AsyncApp non-blocking stdout":
+      privateAccess(AsyncApp)
+
+      test "a run leaves stdout blocking":
+        for rawMode in [false, true]:
+          checkpoint "rawMode: " & $rawMode
+          var output: string
+          var during = -1
+          var afterRun = -1
+          let ran = withRawPty(
+            20,
+            10,
+            output,
+            proc(master: cint) =
+              check (fcntl(STDOUT_FILENO, F_GETFL) and O_NONBLOCK) == 0
+              let app = newAsyncApp(
+                AppConfig(alternateScreen: false, rawMode: rawMode, targetFps: 60)
+              )
+              app.onRenderAsync proc(buffer: var Buffer, app: AsyncApp) =
+                during = fcntl(STDOUT_FILENO, F_GETFL) and O_NONBLOCK
+                app.quit()
+              armWatchdog("a run leaves stdout blocking", 30000)
+              waitFor app.runAsync()
+              disarmWatchdog()
+              afterRun = fcntl(STDOUT_FILENO, F_GETFL) and O_NONBLOCK,
+          )
+          if not ran:
+            skip()
+          else:
+            check during == 0
+            check afterRun == 0
+
+      test "a run started on a stalled tty waits for it to drain":
+        var output: string
+        var renders = 0
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let app = newAsyncApp(AppConfig(alternateScreen: true, targetFps: 60))
+            app.onRenderAsync proc(buffer: var Buffer, app: AsyncApp) =
+              inc renders
+              app.quit()
+            stallPty()
+            armWatchdog("a run started on a stalled tty", 30000)
+            let run = app.runAsync()
+            waitFor sleepMs(3500)
+            check not run.finished
+            check renders == 0
+            drainPty(master, output)
+            output = ""
+            waitFor run
+            disarmWatchdog(),
+        )
+        if not ran:
+          skip()
+        else:
+          check renders > 0
+          check AlternateScreenEnter in output
+          check output.endsWith(AlternateScreenExit)
+
+      test "a cleanup ends a run that waits to start":
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let app = newAsyncApp(
+              AppConfig(alternateScreen: false, mouseCapture: true, targetFps: 60)
+            )
+            var renders = 0
+            app.onRenderAsync proc(buffer: var Buffer, app: AsyncApp) =
+              inc renders
+              app.quit()
+            stallPty()
+            armWatchdog("a cleanup during a stalled start", 30000)
+            let run = app.runAsync()
+            waitFor sleepMs(10)
+            waitFor app.cleanupAsync()
+            drainPty(master, output)
+            output = ""
+            expect IOError:
+              waitFor run
+            disarmWatchdog()
+            check renders == 0
+          ,
+        )
+        if not ran:
+          skip()
+        else:
+          check HideCursorSeq notin output
+          check ClearScreenSeq notin output
+
+      test "a cleanup during a stalled suspend keeps the loop off the terminal":
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let app = newAsyncApp(AppConfig(alternateScreen: false, targetFps: 60))
+            stallPty()
+            armWatchdog("a cleanup during a stalled suspend", 30000)
+            let suspend = app.suspendAsync()
+            waitFor sleepMs(10)
+            # So that the cleanup gets through; the suspend has not run on yet.
+            drainPty(master, output)
+            app.restoreTerminal()
+            waitFor suspend
+            check app.isSuspended
+            check app.terminal.isLent
+            waitFor app.resumeAsync()
+            disarmWatchdog()
+            check not app.isSuspended
+          ,
+        )
+        if not ran:
+          skip()
+
+      test "a blocking switch that gave up goes out once the terminal drains":
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let app = newAsyncApp(AppConfig(alternateScreen: false, targetFps: 60))
+            # Opens the non-blocking tty.
+            waitFor app.terminal.enableFocusEventsAsync()
+            app.inputReader = newAsyncInputReader()
+            stallPty()
+            armWatchdog("a blocking switch that gave up", 30000)
+            app.enableMouse()
+            let gaveUp = not app.terminal.mouseEnabled
+            drainPty(master, output)
+            output = ""
+            check gaveUp
+            check waitFor app.tickAsync()
+            disarmWatchdog()
+            check app.terminal.mouseEnabled
+            app.inputReader.closeAsyncInputReader()
+            app.inputReader = nil,
+        )
+        if not ran:
+          skip()
+        else:
+          check enableMouseMode(MouseSGR) in output
+
+      test "a suspend during a stalled start runs after the setup":
+        var output: string
+        var renders = 0
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let app = newAsyncApp(
+              AppConfig(alternateScreen: true, mouseCapture: true, targetFps: 60)
+            )
+            app.onRenderAsync proc(buffer: var Buffer, app: AsyncApp) =
+              inc renders
+              app.quit()
+            stallPty()
+            armWatchdog("a suspend during a stalled start", 30000)
+            let run = app.runAsync()
+            waitFor sleepMs(10)
+            let suspend = app.suspendAsync()
+            waitFor sleepMs(10)
+            check not suspend.finished
+            drainPty(master, output)
+            waitFor suspend
+            check app.isSuspended
+            check not app.terminal.alternateScreen
+            check not app.terminal.mouseEnabled
+            let before = renders
+            drainPty(master, output)
+            output = ""
+            waitFor sleepMs(100)
+            drainPty(master, output)
+            check output == ""
+            check renders == before
+            waitFor app.resumeAsync()
+            check app.terminal.alternateScreen
+            check app.terminal.mouseEnabled
+            app.quit()
+            waitFor run
+            disarmWatchdog(),
+        )
+        if not ran:
+          skip()
 
     suite "AsyncApp readAvailableEvents":
       privateAccess(AsyncApp)

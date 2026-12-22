@@ -738,3 +738,60 @@ suite "Cursor position query":
       discard close(slave)
       discard close(master)
       check sent == AbortPartialSeq & "Name: \x1b[6n"
+
+suite "Stdout nonblocking write guard":
+  when defined(posix):
+    test "a blocking stdout pipe is non-blocking only for the write":
+      var fds: array[2, cint]
+      require pipe(fds) == 0
+      stdout.flushFile()
+      let saved = dup(STDOUT_FILENO)
+      require saved >= 0
+      var
+        n = -1
+        elapsed = 0.0
+      try:
+        discard dup2(fds[1], STDOUT_FILENO)
+        discard
+          fcntl(STDOUT_FILENO, F_SETFL, fcntl(STDOUT_FILENO, F_GETFL) or O_NONBLOCK)
+        var filler = newString(65536)
+        while posix.write(fds[1], addr filler[0], filler.len.cint) > 0:
+          discard
+        discard fcntl(
+          STDOUT_FILENO, F_SETFL, fcntl(STDOUT_FILENO, F_GETFL) and not O_NONBLOCK
+        )
+        let start = epochTime()
+        let write = writeStdoutAsync("hello")
+        # Others share the flag, so it is off while the write waits too.
+        check not write.finished
+        check (fcntl(STDOUT_FILENO, F_GETFL) and O_NONBLOCK) == 0
+        n = waitFor write
+        elapsed = epochTime() - start
+        check (fcntl(STDOUT_FILENO, F_GETFL) and O_NONBLOCK) == 0
+      finally:
+        discard dup2(saved, STDOUT_FILENO)
+        discard close(saved)
+        discard close(fds[0])
+        discard close(fds[1])
+      check n == 0
+      check elapsed < 10.0
+
+    test "a write keeps an already non-blocking stdout non-blocking":
+      var fds: array[2, cint]
+      require pipe(fds) == 0
+      stdout.flushFile()
+      let saved = dup(STDOUT_FILENO)
+      require saved >= 0
+      var n = -1
+      try:
+        discard dup2(fds[1], STDOUT_FILENO)
+        discard
+          fcntl(STDOUT_FILENO, F_SETFL, fcntl(STDOUT_FILENO, F_GETFL) or O_NONBLOCK)
+        n = waitFor writeStdoutAsync("x")
+        check (fcntl(STDOUT_FILENO, F_GETFL) and O_NONBLOCK) != 0
+      finally:
+        discard dup2(saved, STDOUT_FILENO)
+        discard close(saved)
+        discard close(fds[0])
+        discard close(fds[1])
+      check n == 1
