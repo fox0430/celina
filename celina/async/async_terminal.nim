@@ -251,6 +251,13 @@ proc clearPendingInline(terminal: AsyncTerminal) {.inline.} =
   terminal.hasPendingInline = false
   terminal.pendingInlineLines = 0
 
+proc applyTermios(t: var Termios): bool =
+  ## `TCSAFLUSH` without its wait for the output to drain, which on macOS blocks
+  ## while the terminal is stalled. Drops unread input the same way.
+  result = tcsetattr(STDIN_FILENO, TCSANOW, addr t) != -1
+  if result:
+    discard tcflush(STDIN_FILENO, TCIFLUSH)
+
 proc setRawMode(terminal: AsyncTerminal, reader: AsyncInputReader) =
   if terminal.rawModeEnabled:
     return # Already enabled
@@ -263,7 +270,7 @@ proc setRawMode(terminal: AsyncTerminal, reader: AsyncInputReader) =
   var raw = terminal.originalTermios
   applyTerminalConfig(raw, getRawModeConfig())
 
-  if tcsetattr(STDIN_FILENO, TCSAFLUSH, addr raw) == -1:
+  if not applyTermios(raw):
     when defined(celinaDebug):
       stderr.writeLine("Warning: Failed to set raw mode")
     return
@@ -277,7 +284,7 @@ proc unsetRawMode(terminal: AsyncTerminal, reader: AsyncInputReader) =
   if not terminal.rawModeEnabled:
     return # Not enabled
 
-  if tcsetattr(STDIN_FILENO, TCSAFLUSH, addr terminal.originalTermios) == -1:
+  if not applyTermios(terminal.originalTermios):
     when defined(celinaDebug):
       stderr.writeLine("Warning: Failed to restore terminal settings")
   terminal.rawMode = false

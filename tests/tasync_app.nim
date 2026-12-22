@@ -2580,7 +2580,9 @@ when hasAsyncSupport:
               app.onRenderAsync proc(buffer: var Buffer, app: AsyncApp) =
                 during = fcntl(STDOUT_FILENO, F_GETFL) and O_NONBLOCK
                 app.quit()
+              armWatchdog("a run leaves stdout blocking", 30000)
               waitFor app.runAsync()
+              disarmWatchdog()
               afterRun = fcntl(STDOUT_FILENO, F_GETFL) and O_NONBLOCK,
           )
           if not ran:
