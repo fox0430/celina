@@ -10,9 +10,12 @@ import async_backend
 # The write loops live in core/output_stream.nim (which owns the shared
 # EINTR/EAGAIN/short-write policy in terminal_common and the pending reset);
 # this module only serializes them through the stdout lock.
-from ../core/output_stream import writeStream, writeStreamLocked, flushStdio
+from ../core/output_stream import
+  writeStream, writeStreamLocked, waitWritableLocked, flushStdio, resetPending,
+  writeAbortCount, StreamStop, MayWrite, ssDone, ssStalled, ssAborted, ssFailed
 from ../core/terminal_common import
-  ReadOutcome, classifyReadResult, canQueryCursor, CursorPositionQuerySeq
+  ReadOutcome, classifyReadResult, canQueryCursor, CursorPositionQuerySeq,
+  WriteMaxBlockedWaits
 from ../core/escape_sequence_logic import
   extractCursorReply, PasteEndState, feedPasteEnd
 from ../core/geometry import Position, pos
@@ -426,11 +429,36 @@ template withStdoutLockNow*(body: untyped): bool =
     else:
       false
 
-proc writeStdoutAsync*(data: string): Future[int] {.async.} =
+type StdoutStalledError* = object of IOError
+  ## A write gave up because the terminal does not drain. It may work later,
+  ## unlike one that failed with another `IOError`.
+
+type TerminalAbortedError* = object of IOError
+  ## A write stopped because the terminal was cleaned up, suspended, or
+  ## otherwise handed back while the write was in flight. Unlike
+  ## `StdoutStalledError`, retrying it cannot help.
+
+template untilSent*(body: untyped) =
+  ## Run `body` again while it fails because the terminal does not drain. The
+  ## stdout lock is free between the tries, so other writers get their turn.
+  while true:
+    try:
+      body
+      break
+    except StdoutStalledError:
+      discard
+
+proc writeStdoutAsync*(
+    data: string,
+    maxBlockedWaits = WriteMaxBlockedWaits,
+    stop: ref StreamStop = nil,
+    mayWrite: MayWrite = nil,
+): Future[int] {.async.} =
   ## Async stdout write, serialized through the stdout lock. Loop is
   ## `writeStreamLocked`; this proc only adds the lock. Yields between
-  ## `write(2)` attempts, gives up after `WriteMaxBlockedWaits` no-progress
-  ## waits (~2s) or a hard error.
+  ## `write(2)` attempts, gives up after `maxBlockedWaits` no-progress waits
+  ## (~2s by default) or a hard error; `stop` tells which. Sends nothing once
+  ## `mayWrite` says no.
   ##
   ## Returns bytes written (`data.len` on success). Use `writeOrRaiseAsync`
   ## for critical sequences, `tryWriteAsync` for best-effort ones. Frame paths
@@ -448,7 +476,8 @@ proc writeStdoutAsync*(data: string): Future[int] {.async.} =
 
   var written = 0
   withStdoutLock:
-    written = await writeStreamLocked(data, {})
+    written =
+      await writeStreamLocked(data, {}, maxBlockedWaits, stop, mayWrite = mayWrite)
   written
 
 proc flushStdoutAsync*(): Future[void] {.async.} =
@@ -477,14 +506,20 @@ proc warnShortWrite(n, expected: int, what: string) =
         "Warning: " & what & " truncated (" & $n & "/" & $expected & " bytes)"
       )
 
-proc raiseIfShortWrite(n, expected: int) =
+proc raiseIfShortWrite*(n, expected: int, stop = ssFailed) =
   ## Critical: raise `IOError` if the write was truncated. A half-written control
   ## sequence corrupts terminal state, so a short count is surfaced rather than
-  ## silently swallowed.
+  ## silently swallowed. `stop` picks the subtype: every async write that raises
+  ## goes through here.
   if n != expected:
-    raise newException(
-      IOError, "Terminal write truncated (" & $n & "/" & $expected & " bytes)"
-    )
+    let msg = "Terminal write truncated (" & $n & "/" & $expected & " bytes)"
+    case stop
+    of ssStalled:
+      raise newException(StdoutStalledError, msg)
+    of ssAborted:
+      raise newException(TerminalAbortedError, msg)
+    of ssDone, ssFailed:
+      raise newException(IOError, msg)
 
 proc tryWriteAsync*(data: string): Future[void] {.async.} =
   ## Best-effort async write for non-critical control sequences (cursor
@@ -496,43 +531,56 @@ proc tryWriteAsync*(data: string): Future[void] {.async.} =
   let n = await writeStdoutAsync(data)
   warnShortWrite(n, data.len, "async terminal write")
 
-proc writeOrRaiseAsync*(data: string): Future[void] {.async.} =
+proc writeOrRaiseAsync*(
+    data: string, mayWrite: MayWrite = nil
+): Future[void] {.async.} =
   ## Async write for critical control sequences (screen clears, frame output),
   ## raising `IOError` if the data cannot be flushed in full. A half-written
   ## control sequence corrupts terminal state, so a short count is surfaced
   ## rather than silently swallowed (the bug this fixes) — the async twin of the
   ## sync `writeOrRaise` in core/terminal.nim. Pass the full sequence — the
   ## constants in terminal_common already include the leading ESC.
-  let n = await writeStdoutAsync(data)
-  raiseIfShortWrite(n, data.len)
+  ## `StdoutStalledError` when the terminal does not drain, `TerminalAbortedError`
+  ## when it was taken away.
+  let stop = new(StreamStop)
+  let n = await writeStdoutAsync(data, stop = stop, mayWrite = mayWrite)
+  raiseIfShortWrite(n, data.len, stop[])
 
 # Synchronous Blocking Output Functions
 
-proc writeStdoutBlocking*(data: string): int =
+proc writeStdoutBlocking*(data: string, maxBlockedWaits = WriteMaxBlockedWaits): int =
   ## Blocking write of `data` to stdout via the shared `writeStream` in
   ## core/output_stream.nim (the same path the sync `writeWithRetry` uses,
   ## pending resets included). Instead of yielding, it blocks in
-  ## `pollWritable` while stdout is non-writable. Uses `STDOUT_FILENO`
-  ## directly so it never goes through the stdio buffer or mixes ordering with
-  ## `stdout.write`/`stdout.flushFile`. Returns bytes written (a short count
-  ## means it gave up on a wedged tty, or a pending reset kept it from trying at
-  ## all); never raises.
+  ## `pollWritable` while stdout is non-writable. Writes to `streamFd()`, not
+  ## through the stdio buffer, so the order against
+  ## `stdout.write`/`stdout.flushFile` is the caller's concern.
+  ## Returns bytes written (a short count means it gave up on a wedged tty, or a
+  ## pending reset kept it from trying at all); never raises.
   ##
   ## Intended for mode toggles in `AsyncTerminal` that must stay callable from
   ## both async procs and the synchronous `cleanup` fallback used by crash
   ## handlers/signal hooks.
-  writeStream(data, {})
+  writeStream(data, {}, maxBlockedWaits, makeNonBlocking = true)
 
-proc tryWriteBlocking*(data: string) =
+proc tryWriteBlocking*(data: string, maxBlockedWaits = WriteMaxBlockedWaits) =
   ## Best-effort synchronous write for mode toggles and other non-critical
   ## control sequences. A truncated write is logged under `-d:celinaDebug` and
   ## otherwise ignored. The blocking twin of `tryWriteAsync`.
-  warnShortWrite(writeStdoutBlocking(data), data.len, "blocking terminal write")
+  warnShortWrite(
+    writeStdoutBlocking(data, maxBlockedWaits), data.len, "blocking terminal write"
+  )
 
-proc writeOrRaiseBlocking*(data: string) =
+proc tryWriteOkBlocking*(data: string, maxBlockedWaits = WriteMaxBlockedWaits): bool =
+  ## `tryWriteBlocking` that tells whether the full sequence went out.
+  let n = writeStdoutBlocking(data, maxBlockedWaits)
+  warnShortWrite(n, data.len, "blocking terminal write")
+  n == data.len
+
+proc writeOrRaiseBlocking*(data: string, maxBlockedWaits = WriteMaxBlockedWaits) =
   ## Synchronous write for critical mode toggles, raising `IOError` if the data
   ## cannot be flushed in full. The blocking twin of `writeOrRaiseAsync`.
-  raiseIfShortWrite(writeStdoutBlocking(data), data.len)
+  raiseIfShortWrite(writeStdoutBlocking(data, maxBlockedWaits), data.len)
 
 # Buffer Management
 
@@ -604,21 +652,54 @@ proc readCursorReplyAsync(
   finally:
     reader.buffer.add(bytes)
 
+proc queryCursorPositionOrRaiseAsync*(
+    reader: AsyncInputReader, timeoutMs: int, mayWrite: MayWrite = nil
+): Future[Option[Position]] {.async.} =
+  ## `queryCursorPositionAsync` that raises `IOError` when the query could not
+  ## be sent, so none means a terminal that does not answer. Sends nothing once
+  ## a blocking restore ran or `mayWrite` says no: the reply would reach the
+  ## shell or another program.
+  if not reader.isLive() or reader.closed or not canQueryCursor():
+    return none(Position)
+  let aborts = writeAbortCount()
+  let mayQuery: MayWrite = proc(): bool =
+    writeAbortCount() == aborts and (mayWrite.isNil or mayWrite())
+  var written = 0
+  let stop = new(StreamStop)
+  withStdoutLock:
+    # Reset sent and stdout writable before touching C stdio, so a stalled
+    # terminal does not block the event loop inside fflush.
+    while true:
+      if resetPending():
+        discard await writeStreamLocked(
+          "", {}, stop = stop, resetAlone = true, mayWrite = mayQuery
+        )
+      else:
+        await waitWritableLocked(stop, mayQuery)
+        if not resetPending():
+          break
+      if stop[] != ssDone:
+        break
+    if stop[] == ssDone:
+      if flushStdio(makeNonBlocking = true):
+        written = await writeStreamLocked(
+          CursorPositionQuerySeq, {}, stop = stop, mayWrite = mayQuery
+        )
+      else:
+        stop[] = ssFailed
+  raiseIfShortWrite(written, CursorPositionQuerySeq.len, stop[])
+  return await reader.readCursorReplyAsync(timeoutMs)
+
 proc queryCursorPositionAsync*(
     reader: AsyncInputReader, timeoutMs: int
 ): Future[Option[Position]] {.async.} =
   ## Async `queryCursorPosition`: same contract, reading through `reader`.
   ## Keys typed while waiting stay in `reader`'s buffer. No other task may
   ## read from `reader` meanwhile.
-  if not reader.isLive() or reader.closed or not canQueryCursor():
+  try:
+    return await reader.queryCursorPositionOrRaiseAsync(timeoutMs)
+  except IOError:
     return none(Position)
-  var written = 0
-  withStdoutLock:
-    if flushStdio():
-      written = await writeStreamLocked(CursorPositionQuerySeq, {})
-  if written != CursorPositionQuerySeq.len:
-    return none(Position)
-  return await reader.readCursorReplyAsync(timeoutMs)
 
 # Testing and Validation
 

@@ -173,6 +173,21 @@ proc drainPty*(master: cint, output: var string) =
       break
     output.add buf[0 ..< n]
 
+proc stallPty*() =
+  ## Fill the pty through a second description, so stdout keeps its flags.
+  let fd = posix.open(ttyname(STDOUT_FILENO), O_WRONLY or O_NONBLOCK or O_NOCTTY)
+  doAssert fd != -1
+  var filler = newString(4096)
+  # The kernel moves the bytes on in the background, which makes room again.
+  var idle = 0
+  while idle < 10:
+    inc idle
+    for size in [filler.len, 1]:
+      while posix.write(fd, addr filler[0], size) > 0:
+        idle = 0
+    sleep(5)
+  discard close(fd)
+
 proc withPtyStdout*(cols, rows: int, output: var string, body: proc()): bool =
   ## Run `body` with stdout on a pty of the given size and append what it
   ## wrote to `output`. Returns false without running `body` if the pty cannot

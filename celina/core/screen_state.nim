@@ -264,6 +264,10 @@ proc takeExitMove*(s: var ScreenState): string =
     s.exitArmed = false
     result = makeCursorPositionSeq(0, s.originRow + s.height - 1) & "\r\n"
 
+proc rearmExitMove*(s: var ScreenState) =
+  ## Make the next `takeExitMove` return the move again: it did not go out.
+  s.exitArmed = true
+
 proc planFrame*(
     s: ScreenState, buffer: Buffer, cursor: CursorRequest, wrap: bool
 ): FramePlan {.raises: [].} =

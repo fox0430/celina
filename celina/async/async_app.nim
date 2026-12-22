@@ -8,7 +8,8 @@ import std/[options, monotimes, times, strformat, deques]
 import async_backend, async_terminal, async_events, async_renderer
 from async_io import
   AsyncInputReader, newAsyncInputReader, closeAsyncInputReader, isLive, isStdoutLocked,
-  hasInput, hasPendingInput, ceilMs
+  hasInput, hasPendingInput, ceilMs, StdoutStalledError, TerminalAbortedError,
+  untilSent, writeOrRaiseAsync
 import
   ../core/[
     geometry, buffer, events, fps, config, tick_common, cursor, terminal,
@@ -55,10 +56,8 @@ type
     terminalActive: bool
       ## True from `runAsync`'s setup until its final restore. Unlike
       ## `state.running`, it also covers setup.
-    terminalLent: bool
-      ## Set from the start of `suspendAsync` to the end of `resumeAsync`,
-      ## even one that fails: the loop leaves the terminal to the other
-      ## program. Reset on each run.
+    resizeOwed: bool ## A write of the last resize failed, so the loop has to redo it.
+    resizeEventOwed: bool ## A detected resize has not been reported to handlers yet.
     when hasChronos:
       runFuture: Future[void]
         ## Set on runAsync entry, cleared on exit. shutdownAsync targets
@@ -177,12 +176,13 @@ proc isInputReaderLive*(app: AsyncApp): bool =
 proc isInline(app: AsyncApp): bool {.inline.} =
   app.config.viewport.kind == vkInline
 
-proc setupAsync(app: AsyncApp) {.async.} =
-  if app.inputReader.isNil:
-    app.inputReader = newAsyncInputReader()
+proc setupInTurn(app: AsyncApp, cleanups: int) {.async.} =
+  app.terminal.raiseIfCleanedSince(cleanups)
+  app.terminal.reclaimForSetup()
 
   if app.config.alternateScreen and not app.isInline:
-    await app.terminal.enableAlternateScreenAsync()
+    await app.terminal.turnOnInTurn(tmAlternateScreen)
+    app.terminal.raiseIfCleanedSince(cleanups)
 
   if app.config.rawMode:
     app.terminal.enableRawMode(app.inputReader)
@@ -190,26 +190,49 @@ proc setupAsync(app: AsyncApp) {.async.} =
   app.terminal.updateSize()
 
   if app.config.mouseCapture:
-    await app.terminal.enableMouseAsync()
+    await app.terminal.turnOnInTurn(tmMouse)
+    app.terminal.raiseIfCleanedSince(cleanups)
 
   if app.config.bracketedPaste:
-    await app.terminal.enableBracketedPasteAsync()
+    await app.terminal.turnOnInTurn(tmBracketedPaste)
+    app.terminal.raiseIfCleanedSince(cleanups)
 
   if app.config.focusEvents:
-    await app.terminal.enableFocusEventsAsync()
+    await app.terminal.turnOnInTurn(tmFocusEvents)
 
-  await hideCursorAsync()
+  untilSent:
+    app.terminal.raiseIfCleanedSince(cleanups)
+    await writeOrRaiseAsync(HideCursorSeq, app.terminal.whileOurs(cleanups))
+  await sleepMs(0)
   if app.isInline:
-    await app.terminal.anchorInlineAsync(app.inputReader, app.config.viewport.height)
+    untilSent:
+      app.terminal.raiseIfCleanedSince(cleanups)
+      await app.terminal.anchorInlineAsync(app.inputReader, app.config.viewport.height)
     app.renderer.resize()
   # Records the blank screen, so the first frame is a diff against it.
-  await app.terminal.clearScreenAsync()
+  untilSent:
+    app.terminal.raiseIfCleanedSince(cleanups)
+    await app.terminal.clearScreenAsync()
+  app.terminal.raiseIfCleanedSince(cleanups)
+
+  app.resizeOwed = false
+  app.resizeEventOwed = false
 
   # Idle time counts from this run's start, not from `new` or a previous run.
   app.timings.lastEventTime = getMonoTime()
   app.state.quitDrawn = false
   # The screen was just cleared.
   app.state.renderRequest = true
+
+proc setupAsync(app: AsyncApp) {.async.} =
+  ## Raises IOError if a cleanup starts while a step waits for the terminal. A
+  ## suspend called meanwhile runs after the setup.
+  if app.inputReader.isNil:
+    app.inputReader = newAsyncInputReader()
+
+  let cleanups = app.terminal.cleanupCount
+  app.terminal.withTurn:
+    await app.setupInTurn(cleanups)
 
 proc cleanupAsync(app: AsyncApp) {.async.} =
   ## Internal async cleanup procedure to restore terminal state.
@@ -221,13 +244,25 @@ proc cleanupAsync(app: AsyncApp) {.async.} =
   await app.terminal.cleanupAsync(app.inputReader)
 
 proc handleResizeAsync(app: AsyncApp) {.async.} =
-  ## Handle terminal resize events asynchronously
+  ## Handle terminal resize events asynchronously. When the terminal does not
+  ## drain, or a suspend or a cleanup takes it, `resizeOwed` stays set, so a later
+  ## tick does it again. Any other failed write raises.
   app.terminal.updateSize()
-  if app.isInline:
-    await app.terminal.reanchorInlineAsync(app.inputReader)
-  app.renderer.resize()
-  # Clear screen to avoid artifacts from old content
-  await app.terminal.clearScreenAsync()
+  app.resizeOwed = true
+  try:
+    if app.isInline:
+      await app.terminal.reanchorInlineAsync(app.inputReader)
+    app.renderer.resize()
+    # Clear screen to avoid artifacts from old content
+    await app.terminal.clearScreenAsync()
+    app.resizeOwed = false
+  except StdoutStalledError:
+    # As with a cut frame, the loop goes on.
+    app.renderer.resize()
+    app.terminal.invalidate()
+  except TerminalAbortedError:
+    # A suspend or a cleanup took the terminal: still owed.
+    discard
 
 proc dispatchEventAsync*(app: AsyncApp, event: Event): Future[EventResult] {.async.} =
   ## Invoke the configured async event handler for the given event.
@@ -316,7 +351,11 @@ proc renderAsync(app: AsyncApp): Future[StreamWrite] {.async.} =
   return outcome
 
 proc renderFrameAsync(app: AsyncApp) {.async.} =
-  ## Draw a frame, requesting another if it was cut short.
+  ## Draw a frame, requesting another if it was cut short. Inline, nothing is
+  ## drawn while a resize is owed: the viewport may have moved.
+  if app.isInline and app.resizeOwed:
+    app.state.renderRequest = true
+    return
   app.state.renderRequest = false
   app.fpsMonitor.startFrame()
   let outcome = await app.renderAsync()
@@ -331,7 +370,7 @@ proc runFrameAsync(app: AsyncApp) {.async.} =
   ## Draws nothing while suspended.
   app.fpsMonitor.beginFrame()
   app.dispatchFrameAsync()
-  if app.terminalLent:
+  if app.terminal.isLent:
     return
   if app.config.renderMode == rmContinuous or app.renderRequested():
     await app.renderFrameAsync()
@@ -345,10 +384,14 @@ proc renderNow*(app: AsyncApp): bool =
   ## Draws whatever the render mode, takes the frame request, and runs the frame
   ## handler first when a frame of the frame clock is due. Returns false,
   ## drawing nothing and keeping the request, outside `runAsync`, while
-  ## suspended, while another writer holds stdout, or in the frame or render
-  ## handler. A failed write is ignored as in the loop; a resize is left for the
-  ## loop to report, so the frame keeps the size the app last saw.
-  if not app.state.running or app.terminalLent or isStdoutLocked() or app.state.inFrame:
+  ## suspended, while another writer holds stdout, in the frame or render
+  ## handler, or inline while a resize has yet to be redone. A failed write is
+  ## ignored as in the loop; a resize is left for the loop to report, so the
+  ## frame keeps the size the app last saw.
+  if not app.state.running or app.terminal.isLent or isStdoutLocked() or
+      app.state.inFrame:
+    return false
+  if app.isInline and app.resizeOwed:
     return false
   if app.fpsMonitor.frameDue():
     app.fpsMonitor.beginFrame()
@@ -373,15 +416,27 @@ proc renderNow*(app: AsyncApp): bool =
 
 proc drawLastFrameAsync(app: AsyncApp) {.async.} =
   ## Async `App.drawLastFrame`. Draws nothing while suspended.
-  if app.terminalLent:
+  if app.terminal.isLent:
     return
   let (width, height, read) = getTerminalSizeFromSystem()
-  let resized = read and app.state.resizeState.checkResize(width, height)
+  let resized =
+    (read and app.state.resizeState.checkResize(width, height)) or app.resizeOwed
   if resized:
     await app.handleResizeAsync()
   if resized or not app.state.quitDrawn or app.renderRequested():
     app.dispatchFrameAsync()
     await app.renderFrameAsync()
+
+proc tickSuspendedAsync(app: AsyncApp): Future[bool] {.async.} =
+  await sleepMs(clampTimeout(app.fpsMonitor.frameTimeLeft(), 1))
+  # Still called: one of them may be what resumes the app.
+  if (await app.dispatchTickAsync()) == trQuit:
+    return false
+  # No drawing even if resumed by now: the next tick checks the size first.
+  if app.fpsMonitor.frameDue():
+    app.fpsMonitor.beginFrame()
+    app.dispatchFrameAsync()
+  return not app.state.shouldQuit
 
 proc tickAsync(app: AsyncApp): Future[bool] {.async.} =
   ## Process one async application tick (events + render).
@@ -401,22 +456,33 @@ proc tickAsync(app: AsyncApp): Future[bool] {.async.} =
   ## Returns:
   ##   true to continue running, false to exit the application loop
   try:
-    if app.terminalLent:
-      await sleepMs(clampTimeout(app.fpsMonitor.frameTimeLeft(), 1))
-      # Still called: one of them may be what resumes the app.
-      if (await app.dispatchTickAsync()) == trQuit:
-        return false
-      # No drawing even if resumed by now: the next tick checks the size first.
-      if app.fpsMonitor.frameDue():
-        app.fpsMonitor.beginFrame()
-        app.dispatchFrameAsync()
-      return not app.state.shouldQuit
+    if app.terminal.isLent:
+      return await app.tickSuspendedAsync()
+
+    if app.terminal.owesModes:
+      await app.terminal.settleOwedAsync()
+      if app.terminal.isLent:
+        return await app.tickSuspendedAsync()
 
     # Check for resize event by polling terminal size
     let currentSize = getTerminalSizeOrDefault()
-    if app.state.resizeState.checkResize(currentSize.width, currentSize.height):
-      let resizeEvent = Event(kind: Resize)
+    let resized =
+      app.state.resizeState.checkResize(currentSize.width, currentSize.height)
+    if resized:
+      app.resizeEventOwed = true
+    let owed = app.resizeOwed
+    let oldSize = app.terminal.viewportSize
+    if resized or owed:
       await app.handleResizeAsync()
+      # The screen was cleared.
+      app.state.renderRequest = true
+      if app.terminal.isLent:
+        return await app.tickSuspendedAsync()
+
+    # Redoing a resize can change the inline viewport after its event.
+    if app.resizeEventOwed or (owed and app.terminal.viewportSize != oldSize):
+      app.resizeEventOwed = false
+      let resizeEvent = Event(kind: Resize)
 
       # Broadcast to per-window resize handlers before the global handler
       # (same ordering as the sync App; see `core/app.nim`).
@@ -433,7 +499,7 @@ proc tickAsync(app: AsyncApp): Future[bool] {.async.} =
 
       # Stamp after dispatch, as for input events.
       app.timings.lastEventTime = getMonoTime()
-      # The screen was cleared.
+      # After the handlers, so the request covers what they changed.
       app.state.renderRequest = true
 
     # Calculate remaining time until the next frame (used as poll timeout)
@@ -454,7 +520,7 @@ proc tickAsync(app: AsyncApp): Future[bool] {.async.} =
       eventsAvailable = await app.inputReader.pollEventsAsync(timeout)
 
     # Another task, or a handler below, can suspend the app during this tick.
-    if not eventsAvailable and hasTimeout and not app.terminalLent:
+    if not eventsAvailable and hasTimeout and not app.terminal.isLent:
       # Check if enough idle time has passed to fire timeout handler
       let elapsedAfterPoll =
         (getMonoTime() - app.timings.lastEventTime).inMilliseconds.int
@@ -466,10 +532,10 @@ proc tickAsync(app: AsyncApp): Future[bool] {.async.} =
         if timeoutResult == trQuit:
           return false
 
-    if eventsAvailable and not app.terminalLent:
+    if eventsAvailable and not app.terminal.isLent:
       var eventCount = 0
 
-      while eventCount < maxEventsPerTick and not app.terminalLent:
+      while eventCount < maxEventsPerTick and not app.terminal.isLent:
         var eventOpt: Option[Event]
         if app.typeahead.len > 0:
           eventOpt = some(app.typeahead.popFirst())
@@ -577,7 +643,6 @@ proc runAsyncInner(app: AsyncApp) {.async.} =
     installSignalHandlersIfRequested(app)
   try:
     app.terminalActive = true
-    app.terminalLent = false
     await app.setupAsync()
     app.state.running = true
 
@@ -598,6 +663,8 @@ proc runAsyncInner(app: AsyncApp) {.async.} =
       # Clear on exit, not entry, so a `quit()` before `runAsync` still
       # counts; after cleanup, so a quit during cleanup belongs to this run.
       app.state.shouldQuit = false
+      app.terminal.dropExitMove()
+      app.terminal.reclaim()
       app.terminalActive = false
       app.inputReader.closeAsyncInputReader()
       app.inputReader = nil
@@ -615,6 +682,19 @@ proc runAsync*(app: AsyncApp) {.async.} =
   ##
   ## A pending `quit()` is dropped on return, so the same app can be run
   ## again.
+  ##
+  ## A terminal that stops draining does not block the event loop: on a tty,
+  ## celina writes through its own non-blocking description of it, so stdout,
+  ## stdin and child processes keep their flags. If the tty cannot be reopened,
+  ## or stdout is not one, stdout is non-blocking during each write.
+  ##
+  ## A frame or a resize gives up after about 2 seconds without progress and is
+  ## redone later. The start of a run, `suspendAsync` and `resumeAsync` wait
+  ## until the terminal drains; `quit()` does not end that wait, a cancel
+  ## (chronos) or `restoreTerminal` does. The cleanup gives up after about 2
+  ## seconds, plus about 2 for each write already in progress or queued, so a
+  ## run that ends while the terminal is stalled can return with the alternate
+  ## screen or another mode still on. `restoreTerminal` tries those again.
   ##
   ## **Behavior change:** an unexpected `CatchableError` raised from
   ## inside the tick loop is now re-raised to the awaiter after
@@ -939,7 +1019,7 @@ proc emergencyRestore*(app: AsyncApp) =
   ##   quit(1)
   ## setControlCHook(onCrash)
   ## ```
-  if app.terminalActive and not app.terminal.isSuspended:
+  if app.terminalActive and not (app.terminal.isSuspended and app.terminal.isLent):
     app.terminal.emergencyRestore(app.inputReader)
   else:
     app.restoreTerminal()
@@ -965,16 +1045,24 @@ proc suspendAsync*(app: AsyncApp) {.async.} =
   ## discard execShellCmd("vim myfile.txt")
   ## await app.resumeAsync()
   ## ```
-  # First, so a tick between the steps does not draw over them.
-  app.terminalLent = true
-  try:
-    await app.terminal.suspendAsync(app.inputReader)
-  finally:
-    app.terminalLent = app.terminal.isSuspended
+  await app.terminal.suspendAsync(app.inputReader)
 
 proc isSuspended*(app: AsyncApp): bool =
-  ## Check if the application is currently suspended
+  ## Check if the application is currently suspended. `restoreTerminal` does not
+  ## end that: the loop leaves the terminal alone until `resumeAsync`.
   app.terminal.isSuspended
+
+proc resumeInTurn(app: AsyncApp) {.async.} =
+  let wasSuspended = app.terminal.isSuspended
+  # Update the app state even when the terminal resume fails partway.
+  try:
+    await app.terminal.resumeInTurn(app.inputReader)
+  finally:
+    if wasSuspended:
+      # Returning from the suspended program counts as activity, like the
+      # start of a run.
+      app.timings.lastEventTime = getMonoTime()
+      app.state.renderRequest = true
 
 proc resumeAsync*(app: AsyncApp) {.async.} =
   ## Resume the TUI after a `suspendAsync()` call.
@@ -982,18 +1070,25 @@ proc resumeAsync*(app: AsyncApp) {.async.} =
   ## Restores terminal state. When the app was suspended, the terminal marks
   ## the screen unknown, so the next frame is a full redraw and is drawn in
   ## `rmOnDemand` too, and the application-timeout idle clock restarts.
-  let wasSuspended = app.isSuspended
-  # Update the app state even when the terminal resume fails partway.
+  app.terminal.withTurn:
+    await app.resumeInTurn()
+
+proc hasHalfSuspend(app: AsyncApp): bool =
+  app.terminal.isSuspended and not app.terminal.isLent
+
+proc undoFailedSuspendAsync(app: AsyncApp) {.async.} =
+  ## Resume after a suspend that stopped halfway, but not one of another task.
+  when hasChronos:
+    if app.terminalActive and app.runEnding:
+      return # The cleanup of the run restores the terminal, without this wait.
+  if not app.hasHalfSuspend:
+    return # Nothing to undo, so do not wait for a turn.
   try:
-    await app.terminal.resumeAsync(app.inputReader)
-  finally:
-    # Otherwise a `suspendAsync` still in progress keeps it.
-    if wasSuspended:
-      app.terminalLent = false
-      # Returning from the suspended program counts as activity, like the
-      # start of a run.
-      app.timings.lastEventTime = getMonoTime()
-      app.state.renderRequest = true
+    app.terminal.withTurn:
+      if app.hasHalfSuspend:
+        await app.resumeInTurn()
+  except CatchableError:
+    discard # The caller raises the error of the suspend.
 
 template withSuspendAsync*(app: AsyncApp, body: untyped) =
   ## Suspend the TUI, execute body, then resume.
@@ -1004,6 +1099,11 @@ template withSuspendAsync*(app: AsyncApp, body: untyped) =
   ## Note: The body should be synchronous code (like execShellCmd).
   ## For async operations, use suspendAsync/resumeAsync directly.
   ##
+  ## A cancel or an error during the suspend skips the body. What the suspend
+  ## did is undone first, which waits for a terminal that does not drain; a
+  ## cleanup or a second cancel ends that wait. When `shutdownAsync` or a signal
+  ## ends the run, nothing is undone: the cleanup of the run follows.
+  ##
   ## Example:
   ## ```nim
   ## app.withSuspendAsync:
@@ -1011,7 +1111,11 @@ template withSuspendAsync*(app: AsyncApp, body: untyped) =
   ##   echo "Press Enter to continue..."
   ##   discard stdin.readLine()
   ## ```
-  await app.suspendAsync()
+  try:
+    await app.suspendAsync()
+  except CatchableError as e:
+    await app.undoFailedSuspendAsync()
+    raise e
   try:
     body
   finally:

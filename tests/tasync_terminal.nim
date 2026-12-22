@@ -1,16 +1,18 @@
 # Tests for async_terminal module
 
 import std/[unittest, strutils, posix, importutils, oserrors]
+from std/times import epochTime
 
 import ../celina/async/[async_backend, async_buffer]
-import ../celina/core/[geometry, colors, buffer, errors]
+import ../celina/core/[geometry, colors, buffer, errors, screen_state]
 
 import ../celina/async/async_terminal {.all.}
 import ../celina/async/async_io {.all.}
 import ./stdout_capture
 import ../celina/core/terminal_common
 from ../celina/core/output_stream import
-  clearPendingReset, resetPending, setPendingReset, srAbort, srOsc8, srSgr, srSyncEnd
+  clearPendingReset, resetPending, setPendingReset, srAbort, srOsc8, srSgr, srSyncEnd,
+  streamFd
 
 when hasChronos:
   import std/deques
@@ -1406,6 +1408,1472 @@ suite "AsyncTerminal Setup Variants":
     else:
       check false
 
+when defined(posix):
+  proc stdFlags(): array[2, cint] =
+    [fcntl(STDIN_FILENO, F_GETFL), fcntl(STDOUT_FILENO, F_GETFL)]
+
+  proc raisesIOError(fut: Future[void]): bool =
+    try:
+      waitFor fut
+    except IOError:
+      result = true
+
+  suite "AsyncTerminal non-blocking stdout":
+    test "the terminal lifecycle leaves the stdin and stdout flags alone":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let before = stdFlags()
+          check (before[1] and O_NONBLOCK) == 0
+          let terminal = newAsyncTerminal()
+          waitFor terminal.setupAsync()
+          check stdFlags() == before
+          check streamFd() != STDOUT_FILENO
+          check (fcntl(streamFd(), F_GETFL) and O_NONBLOCK) != 0
+          check (fcntl(streamFd(), F_GETFD) and FD_CLOEXEC) != 0
+          waitFor terminal.suspendAsync()
+          check stdFlags() == before
+          waitFor terminal.resumeAsync()
+          check stdFlags() == before
+          waitFor terminal.cleanupAsync()
+          check stdFlags() == before
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "a write to a stalled tty keeps the event loop running":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let before = stdFlags()
+          stallPty()
+          armWatchdog("a write to a stalled tty", 20000)
+          let write = writeStdoutAsync("hello")
+          var ticks = 0
+          while not write.finished and ticks < 5:
+            waitFor sleepMs(10)
+            inc ticks
+          check ticks == 5
+          check stdFlags() == before
+          check waitFor(write) == 0
+          # The blocking writes give up as well.
+          newAsyncTerminal().enableMouse()
+          disarmWatchdog(),
+      )
+      if not ran:
+        skip()
+
+    test "suspendAsync waits past the give-up budget for the tty to drain":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableAlternateScreenAsync()
+          waitFor terminal.enableMouseAsync()
+          stallPty()
+          armWatchdog("suspendAsync on a stalled tty", 30000)
+          let suspend = terminal.suspendAsync()
+          waitFor sleepMs(3500)
+          check not suspend.finished
+          check not terminal.isSuspended
+          drainPty(master, output)
+          output = ""
+          waitFor suspend
+          disarmWatchdog()
+          check terminal.isSuspended
+          check not terminal.mouseEnabled
+          check not terminal.alternateScreen
+        ,
+      )
+      if not ran:
+        skip()
+      else:
+        check disableMouseMode(MouseSGR) in output
+        check output.endsWith(AlternateScreenExit)
+
+    test "a cleanup ends a suspend that waits":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableMouseAsync()
+          stallPty()
+          armWatchdog("a cleanup during a stalled suspend", 30000)
+          let suspend = terminal.suspendAsync()
+          waitFor sleepMs(10)
+          waitFor terminal.cleanupAsync()
+          # Without a drain, so the mouse is still on.
+          let raised = suspend.raisesIOError
+          disarmWatchdog()
+          drainPty(master, output)
+          check raised
+          check not terminal.isSuspended
+          waitFor terminal.cleanupAsync()
+          check not terminal.mouseEnabled
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "a resume that waits sets no mode after a cleanup":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableMouseAsync()
+          waitFor terminal.enableFocusEventsAsync()
+          waitFor terminal.suspendAsync()
+          stallPty()
+          armWatchdog("a cleanup during a stalled resume", 30000)
+          let resume = terminal.resumeAsync()
+          waitFor sleepMs(10)
+          waitFor terminal.cleanupAsync()
+          drainPty(master, output)
+          output = ""
+          waitFor resume
+          disarmWatchdog()
+          check not terminal.isSuspended
+          check not terminal.focusEventsEnabled
+        ,
+      )
+      if not ran:
+        skip()
+      else:
+        check FocusEventsEnable notin output
+        check HideCursorSeq notin output
+
+    test "cleanupAsync on a stalled tty waits one budget, not one per step":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableAlternateScreenAsync()
+          waitFor terminal.enableMouseAsync()
+          waitFor terminal.enableBracketedPasteAsync()
+          waitFor terminal.enableFocusEventsAsync()
+          stallPty()
+          armWatchdog("cleanupAsync on a stalled tty", 60000)
+          var start = epochTime()
+          check waitFor(writeStdoutAsync("x")) == 0
+          let budget = epochTime() - start
+          start = epochTime()
+          waitFor terminal.cleanupAsync()
+          let elapsed = epochTime() - start
+          disarmWatchdog()
+          # One step per budget would take five of them.
+          check elapsed < budget * 3
+          check terminal.mouseEnabled
+          check terminal.alternateScreen
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "a cleanup turns off a mode whose enable just went out":
+      for resuming in [false, true]:
+        checkpoint "resuming: " & $resuming
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            if resuming:
+              waitFor terminal.enableAlternateScreenAsync()
+              waitFor terminal.suspendAsync()
+            stallPty()
+            armWatchdog("a cleanup behind a stalled enable", 30000)
+            let enable =
+              if resuming:
+                terminal.resumeAsync()
+              else:
+                terminal.enableAlternateScreenAsync()
+            waitFor sleepMs(10)
+            let cleanup = terminal.cleanupAsync()
+            drainPty(master, output)
+            output = ""
+            waitFor cleanup
+            if resuming:
+              waitFor enable
+            else:
+              expect IOError:
+                waitFor enable
+            disarmWatchdog()
+            check not terminal.alternateScreen
+          ,
+        )
+        if not ran:
+          skip()
+        else:
+          check AlternateScreenEnter in output
+          check output.rfind(AlternateScreenExit) > output.rfind(AlternateScreenEnter)
+
+    test "an enable that waits goes out before a suspend and comes back after it":
+      for delay in [10, 3500]:
+        checkpoint "delay: " & $delay
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            waitFor terminal.enableMouseAsync()
+            stallPty()
+            armWatchdog("a suspend behind a stalled enable", 30000)
+            let enable = terminal.enableFocusEventsAsync()
+            waitFor sleepMs(10)
+            let suspend = terminal.suspendAsync()
+            waitFor sleepMs(delay)
+            drainPty(master, output)
+            output = ""
+            waitFor suspend
+            waitFor enable
+            disarmWatchdog()
+            check terminal.isSuspended
+            check not terminal.focusEventsEnabled
+            drainPty(master, output)
+            check FocusEventsEnable in output
+            waitFor terminal.resumeAsync()
+            check terminal.focusEventsEnabled
+          ,
+        )
+        if not ran:
+          skip()
+
+    test "a resume that waits sets no mode after a blocking cleanup":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableMouseAsync()
+          waitFor terminal.enableFocusEventsAsync()
+          waitFor terminal.suspendAsync()
+          stallPty()
+          armWatchdog("a blocking cleanup during a stalled resume", 30000)
+          let resume = terminal.resumeAsync()
+          waitFor sleepMs(10)
+          terminal.cleanup()
+          drainPty(master, output)
+          output = ""
+          waitFor resume
+          disarmWatchdog()
+          check not terminal.isSuspended
+          check not terminal.focusEventsEnabled
+        ,
+      )
+      if not ran:
+        skip()
+      else:
+        check FocusEventsEnable notin output
+        check HideCursorSeq notin output
+
+    test "a cleanup ends a resume that waits for the alternate screen":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableAlternateScreenAsync()
+          waitFor terminal.suspendAsync()
+          stallPty()
+          armWatchdog("a cleanup during a stalled resume", 30000)
+          let resume = terminal.resumeAsync()
+          waitFor sleepMs(10)
+          waitFor terminal.cleanupAsync()
+          # Without raising.
+          waitFor resume
+          disarmWatchdog()
+          check not terminal.isSuspended
+          check not terminal.alternateScreen
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "a cleanup does not leave an alternate screen that a resume never entered":
+      for kind in ["cleanupAsync", "cleanup", "emergencyRestore"]:
+        checkpoint kind
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            waitFor terminal.enableAlternateScreenAsync()
+            waitFor terminal.suspendAsync()
+            drainPty(master, output)
+            stallPty()
+            armWatchdog("a cleanup after a resume that sent nothing", 30000)
+            let resume = terminal.resumeAsync()
+            waitFor sleepMs(10)
+            if kind == "emergencyRestore":
+              terminal.emergencyRestore()
+            elif kind == "cleanup":
+              terminal.cleanup()
+            else:
+              waitFor terminal.cleanupAsync()
+            waitFor resume
+            drainPty(master, output)
+            output = ""
+            # Now that the terminal drains, a mode still in doubt is sent.
+            waitFor terminal.cleanupAsync()
+            disarmWatchdog(),
+        )
+        if not ran:
+          skip()
+        else:
+          check ShowCursorSeq in output
+          check AlternateScreenExit notin output
+
+    test "a suspend raises when a cleanup left the cursor hidden":
+      for kind in ["cleanupAsync", "cleanup", "emergencyRestore"]:
+        checkpoint kind
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            stallPty()
+            armWatchdog("a suspend with the cursor left hidden", 30000)
+            let suspend = terminal.suspendAsync()
+            waitFor sleepMs(10)
+            if kind == "emergencyRestore":
+              terminal.emergencyRestore()
+            elif kind == "cleanup":
+              terminal.cleanup()
+            else:
+              waitFor terminal.cleanupAsync()
+            let raised = suspend.raisesIOError
+            drainPty(master, output)
+            check raised
+            check not terminal.isSuspended
+            # A cleanup that showed the cursor is no reason to raise.
+            check terminal.takeTurn()
+            let second = terminal.suspendAsync()
+            waitFor terminal.cleanupAsync()
+            terminal.endTurn()
+            waitFor second
+            disarmWatchdog()
+            check terminal.isSuspended
+          ,
+        )
+        if not ran:
+          skip()
+
+    test "a setup that waits stops after a cleanup":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          # Already on, so the setup waits at its clear.
+          waitFor terminal.enableAlternateScreenAsync()
+          stallPty()
+          armWatchdog("a cleanup during a stalled setup", 30000)
+          let setup = terminal.setupWithMouseAsync()
+          waitFor sleepMs(10)
+          waitFor terminal.cleanupAsync()
+          drainPty(master, output)
+          output = ""
+          expect IOError:
+            waitFor setup
+          disarmWatchdog()
+          check not terminal.mouseEnabled
+        ,
+      )
+      if not ran:
+        skip()
+      else:
+        check ClearScreenSeq notin output
+        check enableMouseMode(MouseSGR) notin output
+
+    test "the last of two overlapping mode switches wins":
+      for blocking in [false, true]:
+        for on in [false, true]:
+          for delay in [10, 3500]:
+            checkpoint "blocking: " & $blocking & ", on: " & $on & ", delay: " & $delay
+            var output: string
+            let ran = withRawPty(
+              20,
+              10,
+              output,
+              proc(master: cint) =
+                let terminal = newAsyncTerminal()
+                if on:
+                  waitFor terminal.enableBracketedPasteAsync()
+                stallPty()
+                armWatchdog("overlapping mode switches", 30000)
+                let first =
+                  if on:
+                    terminal.disableBracketedPasteAsync()
+                  else:
+                    terminal.enableBracketedPasteAsync()
+                waitFor sleepMs(delay)
+                if blocking:
+                  if on:
+                    terminal.enableBracketedPaste()
+                  else:
+                    terminal.disableBracketedPaste()
+                let last =
+                  if blocking:
+                    first
+                  elif on:
+                    terminal.enableBracketedPasteAsync()
+                  else:
+                    terminal.disableBracketedPasteAsync()
+                drainPty(master, output)
+                output = ""
+                waitFor first
+                waitFor last
+                disarmWatchdog()
+                check terminal.bracketedPasteEnabled == on
+              ,
+            )
+            if not ran:
+              skip()
+            elif on:
+              check output.rfind(BracketedPasteEnable) >=
+                output.rfind(BracketedPasteDisable)
+            else:
+              check output.rfind(BracketedPasteDisable) >=
+                output.rfind(BracketedPasteEnable)
+
+    test "a setup leaves the alternate screen after a blocking cleanup":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          stallPty()
+          armWatchdog("a blocking cleanup during a stalled setup", 30000)
+          let setup = terminal.setupAsync()
+          waitFor sleepMs(10)
+          terminal.cleanup()
+          drainPty(master, output)
+          output = ""
+          expect IOError:
+            waitFor setup
+          disarmWatchdog()
+          check not terminal.alternateScreen
+        ,
+      )
+      if not ran:
+        skip()
+      else:
+        check output.rfind(AlternateScreenExit) >= output.rfind(AlternateScreenEnter)
+
+    test "a setup whose clear waits raises after a cleanup":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableAlternateScreenAsync()
+          stallPty()
+          armWatchdog("a cleanup during a stalled clear", 30000)
+          let setup = terminal.setupAsync()
+          waitFor sleepMs(10)
+          let cleanup = terminal.cleanupAsync()
+          drainPty(master, output)
+          expect IOError:
+            waitFor setup
+          waitFor cleanup
+          disarmWatchdog()
+          check not terminal.alternateScreen
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "a suspend during a stalled resume runs after it":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableMouseAsync()
+          waitFor terminal.suspendAsync()
+          stallPty()
+          armWatchdog("a suspend during a stalled resume", 30000)
+          let resume = terminal.resumeAsync()
+          waitFor sleepMs(10)
+          let suspend = terminal.suspendAsync()
+          waitFor sleepMs(10)
+          check not suspend.finished
+          drainPty(master, output)
+          waitFor resume
+          waitFor suspend
+          check terminal.isSuspended
+          check terminal.isLent
+          check not terminal.mouseEnabled
+          # The second suspend saved the restored modes.
+          waitFor terminal.resumeAsync()
+          disarmWatchdog()
+          check terminal.mouseEnabled
+          check not terminal.isLent
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "overlapping suspends keep the saved modes":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableMouseAsync()
+          stallPty()
+          armWatchdog("overlapping suspends", 30000)
+          let first = terminal.suspendAsync()
+          let second = terminal.suspendAsync()
+          waitFor sleepMs(10)
+          drainPty(master, output)
+          waitFor first
+          waitFor second
+          check not terminal.mouseEnabled
+          waitFor terminal.resumeAsync()
+          disarmWatchdog()
+          check terminal.mouseEnabled
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "a resume leaves off a mode whose disable waited for the suspend":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableMouseAsync()
+          waitFor terminal.enableFocusEventsAsync()
+          stallPty()
+          armWatchdog("a suspend behind a stalled disable", 30000)
+          let disable = terminal.disableMouseAsync()
+          waitFor sleepMs(10)
+          let suspend = terminal.suspendAsync()
+          waitFor sleepMs(10)
+          drainPty(master, output)
+          waitFor disable
+          waitFor suspend
+          waitFor terminal.resumeAsync()
+          disarmWatchdog()
+          check not terminal.mouseEnabled
+          check terminal.focusEventsEnabled
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "a mode enabled after a cleanup is on after the resume":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableFocusEventsAsync()
+          stallPty()
+          armWatchdog("an enable after a cleanup", 30000)
+          let suspend = terminal.suspendAsync()
+          waitFor sleepMs(10)
+          # Room for the cleanup, so the suspend succeeds.
+          drainPty(master, output)
+          terminal.cleanup()
+          let enable = terminal.enableMouseAsync()
+          waitFor suspend
+          drainPty(master, output)
+          waitFor enable
+          check not terminal.mouseEnabled
+          waitFor terminal.resumeAsync()
+          disarmWatchdog()
+          check terminal.mouseEnabled
+          check not terminal.focusEventsEnabled
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "a cleanup while suspended leaves the other program's terminal alone":
+      for blocking in [false, true]:
+        checkpoint "blocking: " & $blocking
+        var output, switched, resumed: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            waitFor terminal.enableAlternateScreenAsync()
+            waitFor terminal.enableFocusEventsAsync()
+            waitFor terminal.suspendAsync()
+            terminal.cleanup()
+            drainPty(master, output)
+            check terminal.isSuspended
+            if blocking:
+              terminal.enableMouse()
+            else:
+              waitFor terminal.enableMouseAsync()
+            waitFor terminal.suspendAsync()
+            drainPty(master, switched)
+            check terminal.isSuspended
+            check not terminal.mouseEnabled
+            waitFor terminal.resumeAsync()
+            drainPty(master, resumed)
+            check not terminal.isSuspended
+            check terminal.mouseEnabled
+          ,
+        )
+        if not ran:
+          skip()
+        else:
+          check switched == ""
+          check enableMouseMode(MouseSGR) in resumed
+          check AlternateScreenEnter notin resumed
+          check FocusEventsEnable notin resumed
+          check HideCursorSeq notin resumed
+
+    test "emergencyRestore ends a setup that waits":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          stallPty()
+          armWatchdog("an emergency restore during a stalled setup", 30000)
+          let setup = terminal.setupWithMouseAsync()
+          waitFor sleepMs(10)
+          terminal.emergencyRestore()
+          drainPty(master, output)
+          output = ""
+          expect IOError:
+            waitFor setup
+          disarmWatchdog()
+          check not terminal.mouseEnabled
+        ,
+      )
+      if not ran:
+        skip()
+      else:
+        check enableMouseMode(MouseSGR) notin output
+        check ClearScreenSeq notin output
+
+    when hasChronos:
+      test "a suspend cancelled while it waits its turn does not wedge the next":
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            waitFor terminal.enableMouseAsync()
+            waitFor terminal.suspendAsync()
+            stallPty()
+            armWatchdog("a cancelled suspend", 30000)
+            let resume = terminal.resumeAsync()
+            waitFor sleepMs(10)
+            let parked = terminal.suspendAsync()
+            waitFor parked.cancelAndWait()
+            check parked.cancelled
+            check terminal.isLent
+            let last = terminal.suspendAsync()
+            waitFor resume.cancelAndWait()
+            check resume.cancelled
+            drainPty(master, output)
+            waitFor last
+            disarmWatchdog()
+            check not terminal.turnTaken
+            check terminal.isLent
+          ,
+        )
+        if not ran:
+          skip()
+
+      test "a suspend after a cancelled one still saves the modes":
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            waitFor terminal.enableAlternateScreenAsync()
+            waitFor terminal.enableMouseAsync()
+            waitFor terminal.enableBracketedPasteAsync()
+            waitFor terminal.enableFocusEventsAsync()
+            waitFor terminal.enableSyncOutputAsync()
+            stallPty()
+            armWatchdog("a suspend after a cancelled one", 30000)
+            let first = terminal.suspendAsync()
+            waitFor sleepMs(10)
+            waitFor first.cancelAndWait()
+            check first.cancelled
+            check not terminal.isLent
+            drainPty(master, output)
+            waitFor terminal.suspendAsync()
+            check not terminal.alternateScreen
+            check not terminal.mouseEnabled
+            waitFor terminal.resumeAsync()
+            disarmWatchdog()
+            check terminal.alternateScreen
+            check terminal.mouseEnabled
+            check terminal.bracketedPasteEnabled
+            check terminal.focusEventsEnabled
+            check terminal.syncOutputEnabled
+          ,
+        )
+        if not ran:
+          skip()
+
+      test "a suspend after a cancelled resume hands the terminal over":
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            waitFor terminal.enableAlternateScreenAsync()
+            waitFor terminal.enableMouseAsync()
+            terminal.enableRawMode()
+            waitFor terminal.suspendAsync()
+            drainPty(master, output)
+            stallPty()
+            armWatchdog(
+              "a suspend after a cancelled resume hands the terminal over", 30000
+            )
+            let resume = terminal.resumeAsync()
+            waitFor sleepMs(10)
+            # As if the resume had got past these steps.
+            terminal.alternateScreen = true
+            terminal.enableRawMode()
+            waitFor resume.cancelAndWait()
+            check terminal.isSuspended
+            check not terminal.isLent
+            drainPty(master, output)
+            waitFor terminal.disableMouseAsync()
+            waitFor terminal.suspendAsync()
+            check terminal.isLent
+            check not terminal.alternateScreen
+            check not terminal.rawMode
+            waitFor terminal.resumeAsync()
+            check terminal.alternateScreen
+            check terminal.rawMode
+            check not terminal.mouseEnabled
+            disarmWatchdog(),
+        )
+        if not ran:
+          skip()
+
+      test "a cancel during a cleanup is not lost to the calls that wait for it":
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            waitFor terminal.enableAlternateScreenAsync()
+            stallPty()
+            armWatchdog("a cancelled cleanup", 60000)
+            var start = epochTime()
+            discard waitFor writeStdoutAsync("x")
+            let budget = epochTime() - start
+            let cleanup = terminal.cleanupAsync()
+            waitFor sleepMs(10)
+            let suspend = terminal.suspendAsync()
+            start = epochTime()
+            waitFor cleanup.cancelAndWait()
+            let elapsed = epochTime() - start
+            let raised = suspend.raisesIOError
+            disarmWatchdog()
+            drainPty(master, output)
+            # One budget for the reset, not another for the alternate screen.
+            check elapsed < budget * 1.6
+            check cleanup.cancelled
+            check raised
+            check not terminal.isSuspended
+          ,
+        )
+        if not ran:
+          skip()
+
+      test "a setup cancelled in its last step is rolled back":
+        proc cancelLastStep(terminal: AsyncTerminal, setup: Future[void]) {.async.} =
+          while not terminal.wanted[tmMouse]:
+            await sleepMs(0)
+          await setup.cancelAndWait()
+
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            let setup = terminal.setupWithMouseAsync()
+            waitFor cancelLastStep(terminal, setup)
+            check setup.cancelled
+            check not terminal.alternateScreen
+            check not terminal.rawMode
+            check not terminal.mouseEnabled
+          ,
+        )
+        if not ran:
+          skip()
+
+    test "an enable during a stalled suspend waits for the resume":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableMouseAsync()
+          waitFor terminal.enableBracketedPasteAsync()
+          stallPty()
+          armWatchdog("an enable during a stalled suspend waits for the resume", 30000)
+          let suspend = terminal.suspendAsync()
+          waitFor sleepMs(10)
+          let mouse = terminal.enableMouseAsync()
+          let paste = terminal.enableBracketedPasteAsync()
+          let focus = terminal.enableFocusEventsAsync()
+          waitFor sleepMs(10)
+          drainPty(master, output)
+          waitFor suspend
+          waitFor mouse
+          waitFor paste
+          waitFor focus
+          check terminal.isSuspended
+          check not terminal.mouseEnabled
+          check not terminal.bracketedPasteEnabled
+          check not terminal.focusEventsEnabled
+          waitFor terminal.resumeAsync()
+          check terminal.mouseEnabled
+          check terminal.bracketedPasteEnabled
+          check terminal.focusEventsEnabled
+          disarmWatchdog(),
+      )
+      if not ran:
+        skip()
+
+    test "a disable during a stalled resume wins":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableAlternateScreenAsync()
+          waitFor terminal.enableMouseAsync()
+          waitFor terminal.suspendAsync()
+          stallPty()
+          armWatchdog("a disable during a stalled resume wins", 30000)
+          let resume = terminal.resumeAsync()
+          waitFor sleepMs(10)
+          let disable = terminal.disableMouseAsync()
+          waitFor sleepMs(10)
+          drainPty(master, output)
+          waitFor resume
+          waitFor disable
+          check terminal.alternateScreen
+          check not terminal.mouseEnabled
+          disarmWatchdog(),
+      )
+      if not ran:
+        skip()
+
+    test "a cleanup drops an enable that waits for its turn":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableMouseAsync()
+          stallPty()
+          armWatchdog("a cleanup drops an enable that waits for its turn", 30000)
+          let suspend = terminal.suspendAsync()
+          waitFor sleepMs(10)
+          let focus = terminal.enableFocusEventsAsync()
+          let screen = terminal.enableAlternateScreenAsync()
+          waitFor terminal.cleanupAsync()
+          drainPty(master, output)
+          check suspend.raisesIOError
+          waitFor focus
+          expect IOError:
+            waitFor screen
+          check not terminal.focusEventsEnabled
+          check not terminal.alternateScreen
+          disarmWatchdog(),
+      )
+      if not ran:
+        skip()
+
+    test "a suspend that a cleanup overtakes ends after it":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableAlternateScreenAsync()
+          terminal.enableRawMode()
+          stallPty()
+          armWatchdog("a suspend that a cleanup overtakes", 30000)
+          # Both queue for the lock, so the cleanup's first write stalls right
+          # after the suspend saw it.
+          check tryAcquireStdoutLockImmediate()
+          let suspend = terminal.suspendAsync()
+          let cleanup = terminal.cleanupAsync()
+          releaseStdoutLock()
+          let raised = suspend.raisesIOError
+          let cleaned = cleanup.finished
+          # A failed check prints, which blocks on a stalled tty.
+          drainPty(master, output)
+          check cleaned
+          check not terminal.rawMode
+          check raised
+          check not terminal.isSuspended
+          waitFor cleanup
+          waitFor terminal.resumeAsync()
+          disarmWatchdog()
+          check not terminal.isLent
+          check not terminal.rawMode
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "a suspend that got its turn during a cleanup ends after it":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          terminal.enableRawMode()
+          stallPty()
+          armWatchdog("a suspend that got its turn during a cleanup", 30000)
+          check terminal.takeTurn()
+          let suspend = terminal.suspendAsync()
+          let cleanup = terminal.cleanupAsync()
+          terminal.endTurn()
+          # The cursor may still be hidden.
+          let raised = suspend.raisesIOError
+          let cleaned = cleanup.finished
+          drainPty(master, output)
+          check cleaned
+          check raised
+          check not terminal.rawMode
+          waitFor cleanup
+          disarmWatchdog(),
+      )
+      if not ran:
+        skip()
+
+    test "calls made during a cleanup change nothing after it":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableAlternateScreenAsync()
+          terminal.enableRawMode()
+          stallPty()
+          armWatchdog("calls made during a cleanup", 30000)
+          let cleanup = terminal.cleanupAsync()
+          waitFor sleepMs(10)
+          let suspend = terminal.suspendAsync()
+          let resume = terminal.resumeAsync()
+          let mouse = terminal.enableMouseAsync()
+          let setup = terminal.setupAsync()
+          drainPty(master, output)
+          waitFor cleanup
+          output = ""
+          waitFor suspend
+          waitFor resume
+          waitFor mouse
+          expect IOError:
+            waitFor setup
+          disarmWatchdog()
+          check not terminal.isSuspended
+          check not terminal.isLent
+          check not terminal.rawMode
+          check not terminal.mouseEnabled
+          check not terminal.alternateScreen
+          # A later setup is not held up.
+          waitFor terminal.setupAsync()
+          check terminal.rawMode
+          waitFor terminal.cleanupAsync()
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "a mode switched while suspended changes at the resume":
+      for blocking in [false, true]:
+        checkpoint "blocking: " & $blocking
+        let terminal = newAsyncTerminal()
+        discard captureStdout(
+          proc() =
+            terminal.enableMouse()
+            waitFor terminal.suspendAsync()
+        )
+        let during = captureStdout(
+          proc() =
+            if blocking:
+              terminal.disableMouse()
+              terminal.enableFocusEvents()
+              terminal.enableAlternateScreen()
+            else:
+              waitFor terminal.disableMouseAsync()
+              waitFor terminal.enableFocusEventsAsync()
+              waitFor terminal.enableAlternateScreenAsync()
+        )
+        check during == ""
+        let after = captureStdout(
+          proc() =
+            waitFor terminal.resumeAsync()
+        )
+        check not terminal.mouseEnabled
+        check terminal.focusEventsEnabled
+        check terminal.alternateScreen
+        check enableMouseMode(MouseSGR) notin after
+
+    test "a setup raises when a cleanup lands in its last step":
+      let terminal = newAsyncTerminal()
+      proc cleanupInLastStep(terminal: AsyncTerminal) {.async.} =
+        while not terminal.wanted[tmHiddenCursor]:
+          await sleepMs(0)
+        terminal.cleanup()
+
+      discard captureStdout(
+        proc() =
+          let setup = terminal.setupWithHiddenCursorAsync()
+          waitFor cleanupInLastStep(terminal)
+          expect IOError:
+            waitFor setup
+      )
+
+    test "a blocking cleanup turns off a mode that is on while suspended":
+      let terminal = newAsyncTerminal()
+      discard captureStdout(
+        proc() =
+          waitFor terminal.suspendAsync()
+      )
+      # As if its disable had failed.
+      terminal.mouseEnabled = true
+      let output = captureStdout(
+        proc() =
+          terminal.cleanup()
+      )
+      check disableMouseMode(MouseSGR) in output
+      check not terminal.mouseEnabled
+      check terminal.isSuspended
+
+    test "a blocking enable during a stalled suspend waits for the resume":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableAlternateScreenAsync()
+          stallPty()
+          armWatchdog("a blocking enable during a stalled suspend", 30000)
+          let suspend = terminal.suspendAsync()
+          waitFor sleepMs(10)
+          terminal.enableMouse()
+          drainPty(master, output)
+          output = ""
+          waitFor suspend
+          drainPty(master, output)
+          check not terminal.mouseEnabled
+          check enableMouseMode(MouseSGR) notin output
+          waitFor terminal.resumeAsync()
+          disarmWatchdog()
+          check terminal.mouseEnabled
+        ,
+      )
+      if not ran:
+        skip()
+
+    test "enableAlternateScreenAsync raises when a cleanup undoes it":
+      for blocking in [false, true]:
+        checkpoint "blocking: " & $blocking
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            stallPty()
+            armWatchdog("a cleanup behind the alternate screen", 30000)
+            let enable = terminal.enableAlternateScreenAsync()
+            waitFor sleepMs(10)
+            var cleanup: Future[void]
+            if blocking:
+              terminal.cleanup()
+            else:
+              cleanup = terminal.cleanupAsync()
+            drainPty(master, output)
+            expect IOError:
+              waitFor enable
+            if not blocking:
+              waitFor cleanup
+            disarmWatchdog()
+            check not terminal.alternateScreen
+          ,
+        )
+        if not ran:
+          skip()
+
+    test "a mode switch that a cleanup overtakes ends after it":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.enableAlternateScreenAsync()
+          stallPty()
+          armWatchdog("a mode switch that a cleanup overtakes", 30000)
+          check tryAcquireStdoutLockImmediate()
+          let enable = terminal.enableMouseAsync()
+          let cleanup = terminal.cleanupAsync()
+          releaseStdoutLock()
+          waitFor enable
+          let cleaned = cleanup.finished
+          drainPty(master, output)
+          check cleaned
+          waitFor cleanup
+          disarmWatchdog()
+          check not terminal.mouseEnabled
+        ,
+      )
+      if not ran:
+        skip()
+
+    when hasChronos:
+      test "a resume after a cancelled suspend restores the modes":
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            waitFor terminal.enableAlternateScreenAsync()
+            terminal.enableRawMode()
+            armWatchdog("a resume after a cancelled suspend", 30000)
+            let suspend = terminal.suspendAsync()
+            # Holding the lock stops it at the alternate screen, its last step.
+            check tryAcquireStdoutLockImmediate()
+            waitFor sleepMs(10)
+            check not terminal.rawMode
+            waitFor suspend.cancelAndWait()
+            releaseStdoutLock()
+            check suspend.cancelled
+            check terminal.isSuspended
+            check not terminal.isLent
+            waitFor terminal.resumeAsync()
+            disarmWatchdog()
+            check not terminal.isSuspended
+            check terminal.alternateScreen
+            check terminal.rawMode
+          ,
+        )
+        if not ran:
+          skip()
+
+      test "a cancelled enable is not turned on later":
+        var output: string
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let terminal = newAsyncTerminal()
+            stallPty()
+            armWatchdog("a cancelled enable", 30000)
+            let enable = terminal.enableFocusEventsAsync()
+            waitFor sleepMs(10)
+            waitFor enable.cancelAndWait()
+            drainPty(master, output)
+            waitFor terminal.suspendAsync()
+            waitFor terminal.resumeAsync()
+            disarmWatchdog()
+            check not terminal.focusEventsEnabled
+          ,
+        )
+        if not ran:
+          skip()
+
+    test "a resume leaves the cursor shown after a blocking cleanup":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          waitFor terminal.suspendAsync()
+          stallPty()
+          armWatchdog("a blocking cleanup during a stalled cursor hide", 30000)
+          let resume = terminal.resumeAsync()
+          waitFor sleepMs(10)
+          terminal.cleanup()
+          drainPty(master, output)
+          output = ""
+          waitFor resume
+          disarmWatchdog()
+          clearPendingReset(), # what the stalled cleanup still owed
+      )
+      if not ran:
+        skip()
+      else:
+        # The cleanup drops the waiting hide.
+        check HideCursorSeq notin output
+
+    test "a frame behind a synchronized output enable is not wrapped":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          stallPty()
+          armWatchdog("a frame behind a stalled enable", 30000)
+          let enable = terminal.enableSyncOutputAsync()
+          waitFor sleepMs(10)
+          let draw = terminal.renderAsync(newBuffer(20, 10))
+          drainPty(master, output)
+          output = ""
+          waitFor enable
+          waitFor draw
+          disarmWatchdog()
+          check terminal.syncOutputEnabled
+        ,
+      )
+      if not ran:
+        skip()
+      else:
+        check SyncOutputEnable in output
+        check SyncOutputDisable notin output
+
+    test "a blocking cleanup resets a frame that waits mid-write":
+      let terminal = newAsyncTerminal()
+      let output = captureStdout(
+        proc() =
+          check tryAcquireStdoutLockImmediate()
+          try:
+            terminal.cleanup()
+          finally:
+            releaseStdoutLock()
+      )
+      check output.startsWith("\x18")
+      check SyncOutputDisable in output
+      check output.endsWith(ShowCursorSeq)
+
+    test "a cursor query behind a pending reset waits without blocking":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          terminal.cursorReplies = true
+          let reader = newAsyncInputReader()
+          stallPty()
+          setPendingReset({srAbort})
+          armWatchdog("a cursor query behind a pending reset", 20000)
+          let start = epochTime()
+          let query = terminal.reanchorInlineAsync(reader)
+          check epochTime() - start < 1.0
+          expect StdoutStalledError:
+            waitFor query
+          disarmWatchdog()
+          clearPendingReset()
+          reader.closeAsyncInputReader(),
+      )
+      if not ran:
+        skip()
+
+    test "a cursor query that cannot be sent is not a missing reply":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          let terminal = newAsyncTerminal()
+          terminal.cursorReplies = true
+          let reader = newAsyncInputReader()
+          stallPty()
+          armWatchdog("a cursor query on a stalled tty", 20000)
+          expect StdoutStalledError:
+            waitFor terminal.reanchorInlineAsync(reader)
+          disarmWatchdog()
+          reader.closeAsyncInputReader()
+          check terminal.cursorReplies
+        ,
+      )
+      if not ran:
+        skip()
+
+    when defined(linux):
+      test "cleanup turns off a mouse enable that was cut":
+        for sync in [false, true]:
+          let terminal = newAsyncTerminal()
+          let output = captureCutStdout(
+            10,
+            proc() =
+              if sync:
+                terminal.enableMouse()
+              else:
+                waitFor terminal.enableMouseAsync()
+              check not terminal.mouseEnabled
+              if sync:
+                terminal.cleanup()
+              else:
+                waitFor terminal.cleanupAsync()
+            ,
+          )
+          check disableMouseMode(MouseSGR) in output
+
+      test "a mouse disable that was cut can be enabled again":
+        let terminal = newAsyncTerminal()
+        discard captureStdout(
+          proc() =
+            terminal.enableMouse()
+        )
+        discard captureCutStdout(
+          10,
+          proc() =
+            terminal.disableMouse(),
+        )
+        let output = captureStdout(
+          proc() =
+            terminal.enableMouse()
+        )
+        check enableMouseMode(MouseSGR) in output
+        check terminal.mouseEnabled
+
+    test "an exit move that did not go out is sent by the next cleanup":
+      for sync in [false, true]:
+        let terminal = newAsyncTerminal()
+        terminal.screen.enterInline(planBottom(0, 24, 5))
+        withFailingStdout(
+          proc() =
+            if sync:
+              terminal.cleanup()
+            else:
+              waitFor terminal.cleanupAsync()
+        )
+        let output = captureStdout(
+          proc() =
+            terminal.cleanup()
+        )
+        check makeCursorPositionSeq(0, 23) & "\r\n" in output
+
+    test "writes follow stdout to another file":
+      var output: string
+      var captured = ""
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          discard waitFor writeStdoutAsync("one")
+          captured = captureStdout(
+            proc() =
+              discard writeStdoutBlocking("two")
+              discard waitFor writeStdoutAsync("three")
+          )
+          discard writeStdoutBlocking("four")
+          discard waitFor writeStdoutAsync("five"),
+      )
+      if not ran:
+        skip()
+      else:
+        check captured == "twothree"
+        check output == "onefourfive"
+
+    test "a write does not take a closed stdin's number":
+      var output: string
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          discard close(STDIN_FILENO)
+          discard waitFor writeStdoutAsync("x")
+          check fcntl(STDIN_FILENO, F_GETFD) == -1
+          check streamFd() > 2
+        ,
+      )
+      if not ran:
+        skip()
+
 suite "AsyncTerminal Cleanup":
   # Note: rawMode is exercised separately because enableRawMode calls
   # tcsetattr() on the real terminal. The flags toggled below only
@@ -1727,6 +3195,144 @@ suite "AsyncTerminal cleanupAsync":
 
     waitFor terminal.cleanupAsync()
     check not terminal.mouseEnabled
+
+  test "cleanupAsync keeps mode flags when stdout writes fail":
+    let terminal = createTestTerminal()
+    discard captureStdout(
+      proc() =
+        terminal.enableAlternateScreen()
+        terminal.enableMouse()
+        terminal.enableBracketedPaste()
+        terminal.enableFocusEvents()
+        terminal.enableSyncOutput()
+    )
+    let savedStdout = posix.dup(STDOUT_FILENO)
+    let roFd = posix.open("/dev/null", O_RDONLY)
+    require savedStdout >= 0 and roFd >= 0
+    try:
+      discard posix.dup2(roFd, STDOUT_FILENO)
+      waitFor terminal.cleanupAsync()
+    finally:
+      discard posix.dup2(savedStdout, STDOUT_FILENO)
+      discard posix.close(savedStdout)
+      discard posix.close(roFd)
+    check terminal.alternateScreen
+    check terminal.mouseEnabled
+    check terminal.bracketedPasteEnabled
+    check terminal.focusEventsEnabled
+    check terminal.syncOutputEnabled
+    discard captureStdout(
+      proc() =
+        waitFor terminal.cleanupAsync()
+    )
+    check not terminal.alternateScreen
+    check not terminal.mouseEnabled
+    check not terminal.bracketedPasteEnabled
+    check not terminal.focusEventsEnabled
+    check not terminal.syncOutputEnabled
+
+  test "a failed enable can be sent again":
+    let terminal = createTestTerminal()
+    let savedStdout = posix.dup(STDOUT_FILENO)
+    let roFd = posix.open("/dev/null", O_RDONLY)
+    require savedStdout >= 0 and roFd >= 0
+    try:
+      discard posix.dup2(roFd, STDOUT_FILENO)
+      terminal.enableMouse()
+      terminal.enableBracketedPaste()
+      waitFor terminal.enableFocusEventsAsync()
+      waitFor terminal.enableSyncOutputAsync()
+    finally:
+      discard posix.dup2(savedStdout, STDOUT_FILENO)
+      discard posix.close(savedStdout)
+      discard posix.close(roFd)
+    check not terminal.mouseEnabled
+    check not terminal.bracketedPasteEnabled
+    check not terminal.focusEventsEnabled
+    check not terminal.syncOutputEnabled
+    let output = captureStdout(
+      proc() =
+        waitFor terminal.enableMouseAsync()
+        waitFor terminal.enableBracketedPasteAsync()
+        terminal.enableFocusEvents()
+        terminal.enableSyncOutput()
+    )
+    for sent in [
+      enableMouseMode(MouseSGR), BracketedPasteEnable, FocusEventsEnable,
+      SyncOutputEnable,
+    ]:
+      check sent in output
+
+  test "resumeAsync sends the modes a failed suspend left on":
+    let terminal = createTestTerminal()
+    discard captureStdout(
+      proc() =
+        terminal.enableAlternateScreen()
+        terminal.enableMouse()
+        terminal.enableBracketedPaste()
+        terminal.enableFocusEvents()
+        terminal.enableSyncOutput()
+    )
+    let savedStdout = posix.dup(STDOUT_FILENO)
+    let roFd = posix.open("/dev/null", O_RDONLY)
+    require savedStdout >= 0 and roFd >= 0
+    try:
+      discard posix.dup2(roFd, STDOUT_FILENO)
+      waitFor terminal.suspendAsync()
+    finally:
+      discard posix.dup2(savedStdout, STDOUT_FILENO)
+      discard posix.close(savedStdout)
+      discard posix.close(roFd)
+    check terminal.isSuspended
+    check terminal.mouseEnabled
+    let output = captureStdout(
+      proc() =
+        waitFor terminal.resumeAsync()
+    )
+    check not terminal.isSuspended
+    for sent in [
+      AlternateScreenEnter,
+      enableMouseMode(MouseSGR),
+      BracketedPasteEnable,
+      FocusEventsEnable,
+      SyncOutputEnable,
+    ]:
+      check sent in output
+
+  test "cleanup keeps mode flags when stdout writes fail":
+    let terminal = createTestTerminal()
+    discard captureStdout(
+      proc() =
+        terminal.enableAlternateScreen()
+        terminal.enableMouse()
+        terminal.enableBracketedPaste()
+        terminal.enableFocusEvents()
+        terminal.enableSyncOutput()
+    )
+    let savedStdout = posix.dup(STDOUT_FILENO)
+    let roFd = posix.open("/dev/null", O_RDONLY)
+    require savedStdout >= 0 and roFd >= 0
+    try:
+      discard posix.dup2(roFd, STDOUT_FILENO)
+      terminal.cleanup()
+    finally:
+      discard posix.dup2(savedStdout, STDOUT_FILENO)
+      discard posix.close(savedStdout)
+      discard posix.close(roFd)
+    check terminal.alternateScreen
+    check terminal.mouseEnabled
+    check terminal.bracketedPasteEnabled
+    check terminal.focusEventsEnabled
+    check terminal.syncOutputEnabled
+    discard captureStdout(
+      proc() =
+        terminal.cleanup()
+    )
+    check not terminal.alternateScreen
+    check not terminal.mouseEnabled
+    check not terminal.bracketedPasteEnabled
+    check not terminal.focusEventsEnabled
+    check not terminal.syncOutputEnabled
 
   when hasChronos:
     proc enableAllModes(terminal: AsyncTerminal) =

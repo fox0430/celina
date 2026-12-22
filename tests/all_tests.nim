@@ -12,5 +12,5 @@ import ../celina/async/async_backend
 when hasAsyncSupport:
   import
     tasync_app, tasync_buffer, tasync_events, tasync_io, tasync_terminal,
-    tasync_renderer
+    tasync_renderer, tasync_stdout_design, tasync_stdout_followups
 {.pop.}
