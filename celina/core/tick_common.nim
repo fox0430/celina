@@ -56,13 +56,17 @@ proc initResizeState*(width, height: int): ResizeState =
   ## Initialize resize state with the current terminal size
   ResizeState(lastWidth: width, lastHeight: height)
 
+proc sizeDiffers*(state: ResizeState, currentWidth, currentHeight: int): bool =
+  ## Whether the terminal size differs from the last one `checkResize` saw.
+  currentWidth != state.lastWidth or currentHeight != state.lastHeight
+
 proc checkResize*(state: var ResizeState, currentWidth, currentHeight: int): bool =
   ## Check if a resize occurred since last check by comparing terminal size.
   ## Updates the state and returns true if resize detected.
   ##
   ## This approach avoids signal handlers entirely by polling the terminal
   ## size each tick. The ioctl cost is negligible at typical frame rates.
-  if currentWidth != state.lastWidth or currentHeight != state.lastHeight:
+  if state.sizeDiffers(currentWidth, currentHeight):
     state.lastWidth = currentWidth
     state.lastHeight = currentHeight
     return true

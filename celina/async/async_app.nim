@@ -375,6 +375,15 @@ proc runFrameAsync(app: AsyncApp) {.async.} =
   if app.config.renderMode == rmContinuous or app.renderRequested():
     await app.renderFrameAsync()
 
+proc frameReady(app: AsyncApp, resized: bool): bool =
+  ## Async `App.frameReady`.
+  if not app.fpsMonitor.frameDue():
+    return false
+  if resized or (app.state.shouldQuit and not app.isInline):
+    return true
+  let size = getTerminalSizeOrDefault()
+  not app.state.resizeState.sizeDiffers(size.width, size.height)
+
 proc renderNow*(app: AsyncApp): bool =
   ## Draw a frame now, blocking on the write. For a handler that cannot await
   ## and keeps the loop waiting, such as one that waits for a child process:
@@ -447,6 +456,8 @@ proc tickAsync(app: AsyncApp): Future[bool] {.async.} =
   ##   3. Polls for input events with timeout = remaining time
   ##   4. Processes events (max per tick defined in tick_common)
   ##   5. Runs the frame when it is due, drawing it as the render mode says
+  ##      (after a resize during steps 2-4, the next tick runs it instead,
+  ##      unless this one handled a resize in step 1 or the app is quitting)
   ##
   ## See tick_common module for details on CPU efficiency and FPS control.
   ##
@@ -587,7 +598,7 @@ proc tickAsync(app: AsyncApp): Future[bool] {.async.} =
     if (await app.dispatchTickAsync()) == trQuit:
       return false
 
-    if app.fpsMonitor.frameDue():
+    if app.frameReady(resized):
       await app.runFrameAsync()
 
     return not app.state.shouldQuit

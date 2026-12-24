@@ -1425,6 +1425,35 @@ suite "App inline viewport":
 
     test "after a resize at quit, a tick that drew is drawn again":
       var output: string
+      var renders = 0
+      let ran = withRawPty(
+        20,
+        10,
+        output,
+        proc(master: cint) =
+          typeInto(master, "\e[3;1R")
+          let app = inlineApp(3)
+          app.onRender proc(buffer: var Buffer, app: App) =
+            inc renders
+            buffer.setString(0, 0, "hello")
+            if renders == 1:
+              resizePty(master, 20, 6)
+              typeInto(master, "\e[1;1R")
+              app.quit()
+          app.run(),
+      )
+      if not ran:
+        skip()
+      else:
+        check renders == 2
+        # The resize clears the viewport, so the frame must follow that clear.
+        let clear = output.rfind(makeResetAndClearBelowSeq(0))
+        check clear >= 0
+        check "hello" in output[max(clear, 0) .. ^1]
+
+    test "a quit tick held back by a resize draws one frame":
+      var output: string
+      var renders = 0
       let ran = withRawPty(
         20,
         10,
@@ -1437,7 +1466,6 @@ suite "App inline viewport":
             if event.kind == EventKind.Key and event.key.char == "x":
               resizePty(master, 20, 6)
               resized = true
-              # The tick goes on to draw, at the old origin.
               app.quit()
             erContinue
           app.onTick proc(app: App): TickResult =
@@ -1448,12 +1476,14 @@ suite "App inline viewport":
               resized = false
             trContinue
           app.onRender proc(buffer: var Buffer) =
+            inc renders
             buffer.setString(0, 0, "hello")
           app.run(),
       )
       if not ran:
         skip()
       else:
+        check renders == 1
         # The resize clears the viewport, so the frame must follow that clear.
         let clear = output.rfind(makeResetAndClearBelowSeq(0))
         check clear >= 0
@@ -1778,5 +1808,96 @@ when defined(posix):
       else:
         check frames == 1
         check renders == 1
+
+  suite "App resize during a tick":
+    privateAccess(App)
+
+    type ResizeLog = ref object
+      master: cint
+      steady: bool ## Resize again on every resize event
+      entries: seq[string]
+
+    proc resizingApp(log: ResizeLog): App =
+      ## A key suspends the app, resizes the terminal and resumes; "q" then quits.
+      result = newApp(AppConfig(alternateScreen: false, rawMode: false, targetFps: 60))
+      var cols = 90
+      result.onEvent proc(event: Event, app: App): EventResult =
+        if event.kind == Resize:
+          log.entries.add "resize"
+          if log.steady:
+            inc cols
+            resizePty(log.master, cols, 30)
+        elif event.kind == EventKind.Key:
+          app.withSuspend:
+            resizePty(log.master, cols, 30)
+          if event.key.char == "q":
+            app.quit()
+        erContinue
+      result.onRender proc(buffer: var Buffer) =
+        log.entries.add $buffer.area.width & "x" & $buffer.area.height
+
+    proc runOnPty(log: ResizeLog, app: App, body: proc()): bool =
+      var output: string
+      withRawPty(
+        100,
+        40,
+        output,
+        proc(master: cint) =
+          log.master = master
+          app.setup()
+          try:
+            app.state.resizeState = initResizeState(100, 40)
+            body()
+          finally:
+            app.restoreTerminal(),
+      )
+
+    test "a resize while a handler has the app suspended comes before the frame":
+      let log = ResizeLog()
+      let app = resizingApp(log)
+      if not runOnPty(
+        log,
+        app,
+        proc() =
+          typeInto(log.master, "a")
+          check app.tick()
+          check log.entries.len == 0
+          check app.tick()
+        ,
+      ):
+        skip()
+      else:
+        check log.entries == @["resize", "90x30"]
+
+    test "steady resizing does not hold back every frame":
+      let log = ResizeLog(steady: true)
+      let app = resizingApp(log)
+      if not runOnPty(
+        log,
+        app,
+        proc() =
+          typeInto(log.master, "a")
+          for _ in 1 .. 3:
+            check app.tick()
+        ,
+      ):
+        skip()
+      else:
+        check log.entries == @["resize", "90x30", "resize", "91x30"]
+
+    test "a resize in the tick that quits does not drop the frame":
+      let log = ResizeLog()
+      let app = resizingApp(log)
+      if not runOnPty(
+        log,
+        app,
+        proc() =
+          typeInto(log.master, "q")
+          check not app.tick()
+        ,
+      ):
+        skip()
+      else:
+        check log.entries.len == 1
 
 {.pop.}
