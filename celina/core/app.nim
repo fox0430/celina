@@ -268,6 +268,19 @@ proc runFrame(app: App) =
   if app.config.renderMode == rmContinuous or app.renderRequested():
     app.renderFrame()
 
+proc frameReady(app: App, resized: bool): bool =
+  ## Whether to run a frame in this tick. After a resize during the tick, such
+  ## as while a handler had the app suspended, a due frame waits for the next
+  ## tick, which handles the resize first. A tick that handled a resize itself
+  ## (`resized`) does not wait, or steady resizing would leave the screen blank.
+  if not app.fpsMonitor.frameDue():
+    return false
+  # No next tick after a quit. Inline, `drawLastFrame` follows.
+  if resized or (app.state.shouldQuit and not app.isInline):
+    return true
+  let size = getTerminalSizeOrDefault()
+  not app.state.resizeState.sizeDiffers(size.width, size.height)
+
 proc drawLastFrame(app: App) =
   ## Inline, the last frame stays in the scrollback, so it must show the last
   ## events at the size the terminal has now.
@@ -289,6 +302,8 @@ proc tick(app: App): bool =
   ##   3. Polls for input events with timeout = remaining time
   ##   4. Processes events (max per tick defined in tick_common)
   ##   5. Runs the frame when it is due, drawing it as the render mode says
+  ##      (after a resize during steps 2-4, the next tick runs it instead,
+  ##      unless this one handled a resize in step 1 or the app is quitting)
   ##
   ## See tick_common module for details on CPU efficiency and FPS control.
   ##
@@ -297,7 +312,9 @@ proc tick(app: App): bool =
   try:
     # Check for resize event by polling terminal size
     let currentSize = getTerminalSizeOrDefault()
-    if app.state.resizeState.checkResize(currentSize.width, currentSize.height):
+    let resized =
+      app.state.resizeState.checkResize(currentSize.width, currentSize.height)
+    if resized:
       let resizeEvent = Event(kind: Resize)
       app.handleResize()
 
@@ -384,7 +401,7 @@ proc tick(app: App): bool =
     if app.dispatchTick() == trQuit:
       return false
 
-    if app.fpsMonitor.frameDue():
+    if app.frameReady(resized):
       app.runFrame()
 
     return not app.state.shouldQuit
