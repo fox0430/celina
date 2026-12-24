@@ -20,7 +20,7 @@ when hasAsyncSupport:
 
   when defined(posix):
     import std/posix
-    from std/os import sleep
+    from std/os import sleep, execShellCmd
     import ./stdout_capture
 
   # Legacy `bool`-returning handler overloads are exercised below to
@@ -1562,6 +1562,117 @@ when hasAsyncSupport:
             waitFor runFut
           check app.stopSignal == SIGTERM
           check app.signalHandles.len == 0
+
+        test "A SIGINT while suspended goes to the other program only":
+          privateAccess(AsyncApp)
+          let config = AppConfig(
+            alternateScreen: false,
+            rawMode: false,
+            targetFps: 60,
+            installSignalHandler: true,
+          )
+          let app = newAsyncApp(config)
+          let runFut = app.runAsync()
+          waitFor sleepAsync(50.milliseconds)
+          require app.signalHandles.len == 2
+
+          waitFor app.suspendAsync()
+          require app.sigintLent
+          check posix.kill(getpid(), SIGINT) == 0
+          # The child must not inherit a blocked or ignored SIGINT.
+          check execShellCmd("kill -INT $$; exit 0") != 0
+          waitFor sleepAsync(50.milliseconds)
+          waitFor app.resumeAsync()
+          waitFor sleepAsync(50.milliseconds)
+          check not runFut.finished()
+          check app.stopSignal == 0
+
+          # Watched again after the resume.
+          require app.signalHandles.len == 2
+          check posix.kill(getpid(), SIGINT) == 0
+          expect CancelledError:
+            waitFor runFut
+          check app.stopSignal == SIGINT
+
+        test "A SIGINT from before the suspend is done stops the app":
+          privateAccess(AsyncApp)
+          let config = AppConfig(
+            alternateScreen: false,
+            rawMode: false,
+            targetFps: 60,
+            installSignalHandler: true,
+          )
+          let app = newAsyncApp(config)
+          let runFut = app.runAsync()
+          waitFor sleepAsync(50.milliseconds)
+          require app.signalHandles.len == 2
+
+          # No poll in between, so the signal is still pending.
+          check posix.kill(getpid(), SIGINT) == 0
+          app.lendSigint()
+          when defined(linux):
+            require not app.sigintLent
+            expect CancelledError:
+              waitFor runFut
+            check app.stopSignal == SIGINT
+          else:
+            app.quit()
+            waitFor runFut
+
+        test "A suspend that is done after the run started to end keeps SIGINT":
+          privateAccess(AsyncApp)
+          let config = AppConfig(
+            alternateScreen: false,
+            rawMode: false,
+            targetFps: 60,
+            installSignalHandler: true,
+          )
+          let app = newAsyncApp(config)
+          let runFut = app.runAsync()
+          waitFor sleepAsync(50.milliseconds)
+          require app.signalHandles.len == 2
+
+          app.runEnding = true
+          waitFor app.suspendAsync()
+          check app.isSuspended
+          check not app.sigintLent
+          check app.signalHandles.len == 2
+          app.quit()
+          waitFor runFut
+
+        test "A run that ends while suspended puts the SIGINT action back":
+          privateAccess(AsyncApp)
+          proc currentHandler(): auto =
+            var ignore, current: Sigaction
+            ignore.sa_handler = SIG_IGN
+            discard sigemptyset(ignore.sa_mask)
+            discard sigaction(SIGINT, ignore, current)
+            discard sigaction(SIGINT, current, nil)
+            current.sa_handler
+
+          let before = currentHandler()
+          let config = AppConfig(
+            alternateScreen: false,
+            rawMode: false,
+            targetFps: 60,
+            installSignalHandler: true,
+          )
+          let app = newAsyncApp(config)
+          let runFut = app.runAsync()
+          waitFor sleepAsync(50.milliseconds)
+          waitFor app.suspendAsync()
+          require app.sigintLent
+
+          check posix.kill(getpid(), SIGTERM) == 0
+          expect CancelledError:
+            waitFor runFut
+          check app.stopSignal == SIGTERM
+          check not app.sigintLent
+          check currentHandler() == before
+          var mask, none: Sigset
+          discard sigemptyset(none)
+          discard pthread_sigmask(SIG_BLOCK, none, mask)
+          check sigismember(mask, SIGINT) == 0
 
   when not hasChronos:
     suite "AsyncApp shutdownAsync availability":

@@ -734,6 +734,54 @@ when hasAsyncSupport:
           check cancelled
           check not bodyRan
 
+      test "a Ctrl-C breaks a stalled cleanup of a run that ended suspended":
+        var output: string
+        var lent, stuck, reset, ended = false
+        let ran = withRawPty(
+          20,
+          10,
+          output,
+          proc(master: cint) =
+            let app = newAsyncApp(
+              AppConfig(
+                alternateScreen: false,
+                rawMode: false,
+                targetFps: 60,
+                installSignalHandler: true,
+              )
+            )
+            let run = app.runAsync()
+            waitFor sleepMs(50)
+            # Before the suspend: its thread must not take the SIGINT.
+            armWatchdog("a Ctrl-C during a stalled cleanup", 30000)
+            waitFor app.suspendAsync()
+            lent = app.sigintLent
+            drainPty(master, output)
+            output.setLen(0)
+            stallPty()
+            app.quit()
+            for _ in 0 ..< 200:
+              if app.runEnding:
+                break
+              waitFor sleepMs(5)
+            waitFor sleepMs(20)
+            stuck = app.runEnding and not run.finished
+            discard posix.kill(getpid(), SIGINT)
+            waitFor sleepMs(50)
+            run.settleWith(master, output)
+            ended = run.finished
+            # Only the emergency reset turns off modes that were never on.
+            reset = FocusEventsDisable in output
+            disarmWatchdog(),
+        )
+        if not ran:
+          skip()
+        else:
+          check lent
+          check stuck
+          check ended
+          check reset
+
       test "a cancelled withSuspendAsync keeps the suspend of another task":
         var output: string
         var bodyRan = false
