@@ -18,12 +18,15 @@
 ##    - what the name states: `TrueColor` for `*-direct` (also with a number, as in
 ##      `*-direct256`), `Color256` for a name containing `256color`, `Color16` for
 ##      one containing `16color` or `88color`, and for terminals known to show 16
-##      colors where terminfo says 8, such as `xterm`
+##      colors where terminfo says 8, such as `xterm` and its variants (`xterm-*`).
+##      `ansi-*` names and names with a dot, such as `screen.linux`, are not
+##      variants
 ## 4. Without a terminfo entry, a monochrome name is `NoColor`: `dumb`, `emacs`,
 ##    `unknown`, `*-mono`, `*-m`, and monochrome VT terminals such as `vt100`, also
 ##    with a suffix as in `vt100-*`. For other names the result is the highest of
 ##    `COLORTERM` and the name as above, where modern terminals such as
-##    `xterm-kitty` and `alacritty` are `Color256`, and an unknown name is `Color8`.
+##    `xterm-kitty` and `alacritty` are `Color256`, and an unknown name is `Color8`,
+##    as is a variant such as `xterm-new`: some variants have no color.
 ##    An empty `TERM` is `NoColor` unless `COLORTERM` is set as above.
 ##
 ## Whether the output goes to a terminal is not checked. When it may go to a file
@@ -118,6 +121,20 @@ proc levelFromName(term: string): ColorSupport =
   else:
     NoColor
 
+proc isColor16Variant(term: string): bool =
+  ## A variant of a known terminal, such as `screen-w` or `linux-c`. Only for a
+  ## name whose entry has color: some variants, such as `xterm-r6`, have none.
+  if isColorlessTerminal(term):
+    # `xterm-mono` and `linux-m` do not claim the bright colors
+    return false
+  if '.' in term:
+    # `screen.linux` and `screen-bce.linux` name the outer terminal
+    return false
+  for name in Color16Terminals:
+    # `ansi-*` names, such as `ansi-emx`, are separate terminals
+    if name != "ansi" and term.startsWith(name & "-"):
+      return true
+
 proc levelFromCount(colors: int): ColorSupport =
   if colors >= DirectColors:
     TrueColor
@@ -165,8 +182,9 @@ proc detectColorSupportFrom*(
     if countLevel == NoColor:
       NoColor
     else:
+      let variantLevel = if isColor16Variant(term): Color16 else: NoColor
       # A count may be too low: 16-bit entries cannot hold 24-bit color
-      max(countLevel, max(colorTermLevel, levelFromName(term)))
+      max([countLevel, colorTermLevel, levelFromName(term), variantLevel])
 
 proc detectColorSupport*(env: ColorSupportEnv): ColorSupport =
   ## Estimate how many colors to use on the terminal described by `env`.
