@@ -40,7 +40,8 @@ type AppConfig* = object ## Application configuration options
     ## runAsync installs SIGINT/SIGTERM handlers that trigger
     ## shutdownAsync, so runAsync usually ends with `CancelledError`
     ## after restoring the terminal (it can also return normally; see
-    ## `stopSignal`). `exitIfStoppedBySignal` passes the signal on. Ignored
+    ## `stopSignal`). `exitIfStoppedBySignal` passes the signal on. A SIGINT
+    ## while the app is suspended is left to the other program. Ignored
     ## under the sync App, asyncdispatch, and `asyncBackend=none` builds,
     ## and on non-POSIX platforms (e.g. Windows) where the signal-handling
     ## code is not compiled because chronos signal APIs are unavailable.

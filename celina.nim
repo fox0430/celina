@@ -108,5 +108,5 @@ when hasAsyncSupport:
   export async_app, async_buffer, async_events
   export async_terminal except
     anchorInlineAsync, reanchorInlineAsync, viewportSize, dropExitMove, cleanupCount,
-    raiseIfCleanedSince, withTurn, isLent, reclaim, reclaimForSetup, resumeInTurn,
-    turnOnInTurn, owesModes, settleOwedAsync, whileOurs, TerminalMode
+    raiseIfCleanedSince, withTurn, isLent, isWithOther, reclaim, reclaimForSetup,
+    resumeInTurn, turnOnInTurn, owesModes, settleOwedAsync, whileOurs, TerminalMode

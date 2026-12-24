@@ -16,6 +16,9 @@ import
     terminal_common, errors, windows, app, app_delegation, app_handlers,
   ]
 
+when hasChronos and defined(posix):
+  from std/posix import Sigaction
+
 export config
 export tick_common.TickResult
 
@@ -66,11 +69,14 @@ type
         ## Set once the run starts to end (cleanup or `shutdownAsync`).
         ## Reset on each `runAsync` entry.
       when defined(posix):
-        signalHandles: seq[SignalHandle]
+        signalHandles: seq[tuple[sig: cint, handle: SignalHandle]]
           ## SIGINT/SIGTERM handles registered when
           ## config.installSignalHandler is true. Cleared during runAsync
           ## cleanup so handles do not outlive the AsyncApp instance.
           ## POSIX-only: chronos signal APIs are not available on Windows.
+        sigintLent: bool
+          ## SIGINT is not watched, because another program has the terminal.
+        sigintAction: Sigaction ## The action to put back when `sigintLent` ends.
         caughtSignal: cint
           ## Signal that started the stop, 0 if none. Read via `stopSignal`.
           ## Reset on each `runAsync` entry.
@@ -640,6 +646,7 @@ proc cleanupQuietly(app: AsyncApp) {.async.} =
 
 when hasChronos and defined(posix):
   proc installSignalHandlersIfRequested(app: AsyncApp) {.gcsafe, raises: [].}
+  proc takeBackSigint(app: AsyncApp) {.gcsafe, raises: [].}
   proc removeSignalHandlers(app: AsyncApp) {.gcsafe, raises: [].}
 
 proc runAsyncInner(app: AsyncApp) {.async.} =
@@ -666,6 +673,8 @@ proc runAsyncInner(app: AsyncApp) {.async.} =
     app.state.running = false
     when hasChronos:
       app.runEnding = true
+      when defined(posix):
+        app.takeBackSigint() # A Ctrl-C can break a stuck cleanup.
     try:
       await cleanupQuietly(app)
     finally:
@@ -718,7 +727,8 @@ proc runAsync*(app: AsyncApp) {.async.} =
   ## through `shutdownAsync`, so it usually ends with `CancelledError`
   ## after cleanup (it can also return normally; see `stopSignal`).
   ## `stopSignal` tells which signal it was, and `exitIfStoppedBySignal`
-  ## passes it on to the parent process.
+  ## passes it on to the parent process. A SIGINT while the app is suspended
+  ## does not stop it, see `suspendAsync`.
   ##
   ## Example:
   ## ```nim
@@ -923,8 +933,8 @@ when hasChronos and defined(posix):
       {.cast(gcsafe).}:
         # addSignal raises OSError on epoll/kqueue under POSIX. We catch
         # CatchableError to stay backend-agnostic across chronos versions.
-        app.signalHandles.add(addSignal(SIGINT, onSigint, udata))
-        app.signalHandles.add(addSignal(SIGTERM, onSigterm, udata))
+        app.signalHandles.add((SIGINT, addSignal(SIGINT, onSigint, udata)))
+        app.signalHandles.add((SIGTERM, addSignal(SIGTERM, onSigterm, udata)))
     except CatchableError as e:
       when defined(celinaDebug):
         try:
@@ -939,14 +949,69 @@ when hasChronos and defined(posix):
         # so removeSignalHandlers releases the slot.
         inc installedSignalAppCount
 
+  proc ignoreSigint(sig: cint) {.noconv.} =
+    ## Unlike SIG_IGN, an exec resets this to the default action, so the other
+    ## program still gets Ctrl-C.
+    discard
+
+  proc lendSigint(app: AsyncApp) {.gcsafe, raises: [].} =
+    ## Leave Ctrl-C to the program that has the terminal. chronos blocks a signal
+    ## it watches, and a child inherits that, so stop watching it.
+    for i in 0 ..< app.signalHandles.len:
+      if app.signalHandles[i].sig != SIGINT:
+        continue
+      # One from before the suspend was done is for the app: the next poll
+      # reads it. With kqueue it is never pending, and is lost here.
+      var pending: Sigset
+      if sigpending(pending) == 0 and sigismember(pending, SIGINT) == 1:
+        return
+      var ignore, before, after: Sigaction
+      ignore.sa_handler = ignoreSigint
+      ignore.sa_flags = SA_RESTART
+      discard sigemptyset(ignore.sa_mask)
+      discard sigaction(SIGINT, ignore, before)
+      try:
+        {.cast(gcsafe).}:
+          removeSignal(app.signalHandles[i].handle)
+      except CatchableError:
+        discard sigaction(SIGINT, before, nil)
+        return
+      # With kqueue, chronos has just put back the action from before the run.
+      discard sigaction(SIGINT, ignore, after)
+      app.sigintAction = if after.sa_handler == ignoreSigint: before else: after
+      app.signalHandles.delete(i)
+      app.sigintLent = true
+      return
+
+  proc takeBackSigint(app: AsyncApp) {.gcsafe, raises: [].} =
+    ## Undo `lendSigint`.
+    if not app.sigintLent:
+      return
+    app.sigintLent = false
+    # Blocked first, so a Ctrl-C from here on waits for the handler. With
+    # kqueue, chronos drops one that comes before it watches the signal.
+    var mask, oldMask: Sigset
+    discard sigemptyset(mask)
+    discard sigaddset(mask, SIGINT)
+    discard pthread_sigmask(SIG_BLOCK, mask, oldMask)
+    discard sigaction(SIGINT, app.sigintAction, nil)
+    try:
+      {.cast(gcsafe).}:
+        app.signalHandles.add((SIGINT, addSignal(SIGINT, onSigint, cast[pointer](app))))
+    except CatchableError:
+      discard pthread_sigmask(SIG_SETMASK, oldMask, mask)
+
   proc removeSignalHandlers(app: AsyncApp) {.gcsafe, raises: [].} =
     ## Unregister handles installed by installSignalHandlersIfRequested.
     ## Safe to call when none were installed.
-    let hadHandlers = app.signalHandles.len > 0
+    let hadHandlers = app.signalHandles.len > 0 or app.sigintLent
+    if app.sigintLent:
+      app.sigintLent = false
+      discard sigaction(SIGINT, app.sigintAction, nil)
     for h in app.signalHandles:
       try:
         {.cast(gcsafe).}:
-          removeSignal(h)
+          removeSignal(h.handle)
       except CatchableError:
         discard
     app.signalHandles.setLen(0)
@@ -1050,6 +1115,15 @@ proc suspendAsync*(app: AsyncApp) {.async.} =
   ## draws nothing. The tick and frame handlers still run, so resume from one of
   ## them or from another task, not on a key.
   ##
+  ## With `config.installSignalHandler`, a SIGINT (Ctrl-C) goes to the other
+  ## program and does not stop the app until the resume. A SIGTERM still does,
+  ## once the event loop runs again: not during a blocking call like
+  ## `execShellCmd`. Before the resume, remove any chronos watch of SIGINT you
+  ## added (`waitSignal`, `addSignal`), or the resume can crash. Start threads
+  ## before the suspend or after the resume: on Linux, one started in between can
+  ## get a later SIGINT, which then ends the process without restoring the
+  ## terminal.
+  ##
   ## Example:
   ## ```nim
   ## await app.suspendAsync()
@@ -1057,6 +1131,10 @@ proc suspendAsync*(app: AsyncApp) {.async.} =
   ## await app.resumeAsync()
   ## ```
   await app.terminal.suspendAsync(app.inputReader)
+  when hasChronos and defined(posix):
+    # Not when a resume or the end of the run came first.
+    if app.terminal.isWithOther and not app.runEnding:
+      app.lendSigint()
 
 proc isSuspended*(app: AsyncApp): bool =
   ## Check if the application is currently suspended. `restoreTerminal` does not
@@ -1065,6 +1143,8 @@ proc isSuspended*(app: AsyncApp): bool =
 
 proc resumeInTurn(app: AsyncApp) {.async.} =
   let wasSuspended = app.terminal.isSuspended
+  when hasChronos and defined(posix):
+    app.takeBackSigint()
   # Update the app state even when the terminal resume fails partway.
   try:
     await app.terminal.resumeInTurn(app.inputReader)
@@ -1114,6 +1194,8 @@ template withSuspendAsync*(app: AsyncApp, body: untyped) =
   ## did is undone first, which waits for a terminal that does not drain; a
   ## cleanup or a second cancel ends that wait. When `shutdownAsync` or a signal
   ## ends the run, nothing is undone: the cleanup of the run follows.
+  ##
+  ## See `suspendAsync` for signals while suspended.
   ##
   ## Example:
   ## ```nim

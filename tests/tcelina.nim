@@ -220,6 +220,7 @@ when hasAsyncSupport:
       check not compiles(terminal.cleanupCount)
       check not compiles(terminal.raiseIfCleanedSince(0))
       check not compiles(terminal.whileOurs(0))
+      check not compiles(terminal.isWithOther)
       check not compiles(terminal.viewportSize())
 
   suite "Backend Configuration":

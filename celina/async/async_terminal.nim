@@ -231,6 +231,11 @@ proc isLent*(terminal: AsyncTerminal): bool {.inline.} =
   ## about to get it, or is giving it back.
   terminal.owner in {toLending, toOther, toReturning}
 
+proc isWithOther*(terminal: AsyncTerminal): bool {.inline.} =
+  ## Whether another program has the terminal: a suspend is done and no resume
+  ## has started.
+  terminal.owner == toOther
+
 proc whileOurs*(terminal: AsyncTerminal, cleanups: int): MayWrite =
   ## For a write of the app: says no once a cleanup started after `cleanups` was
   ## read, or while the terminal is lent.
