@@ -1,6 +1,6 @@
 # Package
 
-version = "0.18.0"
+version = "0.19.0"
 author = "fox0430"
 description = "A CLI library inspired by Ratatui"
 license = "MIT"
