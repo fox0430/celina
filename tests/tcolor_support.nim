@@ -381,12 +381,29 @@ suite "color classification":
 
     check classify("xterm-color", "", tiDefined(8)) == Color16
 
+  test "variants of known names raise 8 colors to 16":
+    for term in [
+      "xterm-new", "screen-w", "screen-bce", "tmux-foo", "rxvt-color", "linux-c",
+      "konsole-linux", "putty-vt100",
+    ]:
+      check classify(term, "", tiDefined(8)) == Color16
+      check classify(term, "", tiDefined(256)) == Color256
+      check classify(term, "truecolor", tiDefined(8)) == TrueColor
+      check classify(term, "", tiUndefined()) == NoColor
+    # Without an entry, a variant may have no color at all
+    for term in ["xterm-r6", "xterm-new", "linux-c"]:
+      check classify(term, "", tiMissing()) == Color8
+    for term in [
+      "xterms-sun", "linux2.6", "screen.linux", "screen-bce.linux", "ansi-emx"
+    ]:
+      check classify(term, "", tiDefined(8)) == Color8
+
   test "a generic -color name does not raise an entry":
     check classify("eterm-color", "", tiDefined(8)) == Color8
     check classify("foo-color", "", tiDefined(8)) == Color8
 
   test "an entry with color beats a monochrome name":
-    for term in ["qansi-m", "foo-mono", "vt100", "vt100-foo"]:
+    for term in ["qansi-m", "foo-mono", "xterm-mono", "linux-m", "vt100", "vt100-foo"]:
       check classify(term, "", tiDefined(8)) == Color8
       check classify(term, "", tiDefined(256)) == Color256
       check classify(term, "truecolor", tiDefined(8)) == TrueColor
