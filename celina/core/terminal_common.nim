@@ -18,6 +18,19 @@ type
     MouseAll # All events
     MouseSGR # SGR extended mode
 
+  TerminalMode* {.pure.} = enum
+    ## In the order they are turned on. They are turned off in reverse.
+    ## The sync `emergencyRestore` and `suspend`, `SuspendState`,
+    ## `saveSuspendState` and `restoreSuspendedFeatures` name each flag, so add
+    ## a new mode there too.
+    tmAlternateScreen
+    tmRawMode ## set with `tcsetattr`, so it never waits
+    tmMouse
+    tmBracketedPaste
+    tmFocusEvents
+    tmSyncOutput
+    tmHiddenCursor ## frames change it too, so its flag is only a hint
+
   CursorStyle* = enum
     ## Cursor appearance styles
     Default
@@ -159,18 +172,54 @@ const
     ## write (core/output_stream.nim); a reset a caller names for itself does
     ## not have to include it.
 
-  EmergencyResetSeq* =
-    AbortPartialSeq & "\e[0m" & Osc8Reset & SyncOutputDisable & FocusEventsDisable &
-    BracketedPasteDisable & MouseSequences[MouseX10][1] & MouseSequences[MouseButton][1] &
-    MouseSequences[MouseMotion][1] & MouseSequences[MouseAll][1] &
-    MouseSequences[MouseSGR][1] & ShowCursorSeq
+proc enableMouseMode*(mode: MouseMode): string =
+  ## Generate sequence to enable mouse mode
+  if mode == MouseOff:
+    return ""
+
+  result = ""
+  # Enable all modes up to the requested one
+  for m in MouseX10 .. mode:
+    result.add(MouseSequences[m][0])
+
+proc disableMouseMode*(mode: MouseMode): string =
+  ## Generate sequence to disable mouse mode
+  if mode == MouseOff:
+    return ""
+
+  result = ""
+  # Disable in reverse order
+  for i in countdown(ord(mode), ord(MouseX10)):
+    let m = MouseMode(i)
+    result.add(MouseSequences[m][1])
+
+const ModeSequences*: array[TerminalMode, tuple[on, off: string]] = [
+  tmAlternateScreen: (AlternateScreenEnter, AlternateScreenExit),
+  tmRawMode: ("", ""),
+  tmMouse: (enableMouseMode(MouseSGR), disableMouseMode(MouseSGR)),
+  tmBracketedPaste: (BracketedPasteEnable, BracketedPasteDisable),
+  tmFocusEvents: (FocusEventsEnable, FocusEventsDisable),
+  tmSyncOutput: (SyncOutputEnable, SyncOutputDisable),
+  tmHiddenCursor: (HideCursorSeq, ShowCursorSeq),
+]
+  ## What turns each mode on and off. `cleanup`, `suspend` and
+  ## `EmergencyResetSeq` all go through the modes in reverse. The sync
+  ## `Terminal` shares only that order: its enable and disable procs name the
+  ## sequences themselves.
+
+proc allModesOff(): string =
+  for mode in countdown(TerminalMode.high, TerminalMode.low):
+    if mode != tmAlternateScreen:
+      result.add ModeSequences[mode].off
+
+const
+  EmergencyResetSeq* = AbortPartialSeq & "\e[0m" & Osc8Reset & allModesOff()
     ## Everything `cleanup` turns off, plus an SGR and OSC 8 reset, as bytes
     ## for a restore without the terminal object. From another thread, stop
     ## the render thread first or its next frame re-enables the modes.
     ## Does not leave the alternate screen (`CSI ?1049 l` restores the saved
     ## cursor even if it was never entered); use `EmergencyResetAltScreenSeq`.
     ## ANSI only: raw mode and stdin `O_NONBLOCK` are not restored.
-    ## Keep in step with `cleanup` and `suspend`, sync and async.
 
   EmergencyAltScreenTail* = AlternateScreenExit & "\e[0m"
     ## Leaves the alternate screen. Leaving it restores the saved SGR
@@ -843,27 +892,6 @@ proc wrapWithSyncOutput*(output: string): string =
   SyncOutputEnable & output & SyncOutputDisable
 
 # Mouse Input Processing
-
-proc enableMouseMode*(mode: MouseMode): string =
-  ## Generate sequence to enable mouse mode
-  if mode == MouseOff:
-    return ""
-
-  result = ""
-  # Enable all modes up to the requested one
-  for m in MouseX10 .. mode:
-    result.add(MouseSequences[m][0])
-
-proc disableMouseMode*(mode: MouseMode): string =
-  ## Generate sequence to disable mouse mode
-  if mode == MouseOff:
-    return ""
-
-  result = ""
-  # Disable in reverse order
-  for i in countdown(ord(mode), ord(MouseX10)):
-    let m = MouseMode(i)
-    result.add(MouseSequences[m][1])
 
 proc parseMouseEvent*(data: string): tuple[x: int, y: int, button: int, success: bool] =
   ## Parse mouse event from terminal input

@@ -132,6 +132,8 @@ suite "Celina Main Module Tests":
       check not compiles(EmergencyAltScreenTail)
       check not compiles(ReadOutcome)
       check not compiles(classifyReadResult)
+      check not compiles(TerminalMode)
+      check not compiles(ModeSequences)
       check compiles(EmergencyResetSeq)
       check compiles(EmergencyResetAltScreenSeq)
 

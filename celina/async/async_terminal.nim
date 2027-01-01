@@ -33,16 +33,6 @@ from ../core/output_stream import
 export StreamWrite
 
 type
-  TerminalMode* {.pure.} = enum
-    ## In the order they are turned on. They are turned off in reverse.
-    tmAlternateScreen
-    tmRawMode ## set with `tcsetattr`, so it never waits
-    tmMouse
-    tmBracketedPaste
-    tmFocusEvents
-    tmSyncOutput
-    tmHiddenCursor ## frames change it too, so its flag is only a hint
-
   TerminalOwner {.pure.} = enum
     toApp
     toLending ## a suspend in progress
@@ -334,24 +324,10 @@ proc disableRawMode*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) =
   terminal.unsetRawMode(reader)
 
 proc modeSeq(mode: TerminalMode, on: bool): string =
-  case mode
-  of tmAlternateScreen:
-    if on: AlternateScreenEnter else: AlternateScreenExit
-  of tmMouse:
-    if on:
-      enableMouseMode(MouseSGR)
-    else:
-      disableMouseMode(MouseSGR)
-  of tmBracketedPaste:
-    if on: BracketedPasteEnable else: BracketedPasteDisable
-  of tmFocusEvents:
-    if on: FocusEventsEnable else: FocusEventsDisable
-  of tmSyncOutput:
-    if on: SyncOutputEnable else: SyncOutputDisable
-  of tmHiddenCursor:
-    if on: HideCursorSeq else: ShowCursorSeq
-  of tmRawMode:
-    ""
+  if on:
+    ModeSequences[mode].on
+  else:
+    ModeSequences[mode].off
 
 proc flag(terminal: AsyncTerminal, mode: TerminalMode): bool =
   case mode
@@ -1248,15 +1224,14 @@ proc writeCursorResetAsync(
 proc runDisableSequence(
     terminal: AsyncTerminal, reader: AsyncInputReader, budget: var WriteBudget
 ) =
-  ## LIFO disable sequence of the sync `cleanup`. A mode added here belongs in
-  ## `EmergencyResetSeq` too. Goes by what the terminal has, also while
-  ## suspended.
+  ## LIFO disable sequence of the sync `cleanup`. Goes by what the terminal has,
+  ## also while suspended.
   ##
   ## Each step is guarded individually so one failure cannot skip the rest. The
   ## steps are all best-effort and do not raise, but the guard is kept
   ## defensively so a future change to one (or an unexpected exception from a
   ## system call) cannot abort the rest of cleanup.
-  for mode in countdown(tmSyncOutput, tmAlternateScreen):
+  for mode in countdown(TerminalMode.high, TerminalMode.low):
     try:
       if mode == tmRawMode:
         terminal.unsetRawMode(reader)
@@ -1297,16 +1272,13 @@ proc cleanup*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) =
   terminal.screen.recordCursorReset(outcomeOf(resetWritten, resetBytes.len))
   budget.noteWrite(resetWritten, resetBytes.len)
   terminal.unsure.incl tmHiddenCursor
-  if not terminal.sendBlocking(
-    tmHiddenCursor, false, takeLock = false, maxBlockedWaits = budget.maxBlockedWaits
-  ):
-    budget.degradeWriteBudget()
   runDisableSequence(terminal, reader, budget)
 
 proc clearModeFlags(terminal: AsyncTerminal) =
   ## Mark the modes `EmergencyResetSeq` turns off as disabled.
-  for mode in tmMouse .. tmHiddenCursor:
-    terminal.recordMode(mode, false)
+  for mode in TerminalMode:
+    if mode notin {tmAlternateScreen, tmRawMode}:
+      terminal.recordMode(mode, false)
 
 proc disableRawModeQuietly(terminal: AsyncTerminal, reader: AsyncInputReader) =
   # unsetRawMode can raise from its celinaDebug stderr warnings.
@@ -1414,11 +1386,8 @@ proc cleanupStepsAsync(terminal: AsyncTerminal, reader: AsyncInputReader) {.asyn
   step:
     if not await terminal.writeCursorResetAsync(budget.maxBlockedWaits):
       budget.degradeWriteBudget()
-  step:
-    terminal.unsure.incl tmHiddenCursor
-    send(ShowCursorSeq):
-      terminal.recordMode(tmHiddenCursor, false)
-  for mode in countdown(tmSyncOutput, tmAlternateScreen):
+  terminal.unsure.incl tmHiddenCursor
+  for mode in countdown(TerminalMode.high, TerminalMode.low):
     step:
       if mode == tmRawMode:
         terminal.unsetRawMode(reader)
@@ -1434,8 +1403,8 @@ proc cleanupAsync*(terminal: AsyncTerminal, reader: AsyncInputReader = nil) {.as
   ## restored before leaving the alternate screen so the final `tcsetattr`
   ## runs while the program-mode screen is still active. Mirrors the sync
   ## `terminal.cleanup()` policy — app-level wrappers should delegate here.
-  ## A mode added here belongs in `EmergencyResetSeq` too. The first write
-  ## sends the reset a cut frame needs, so nothing has to be prepended here.
+  ## The first write sends the reset a cut frame needs, so nothing has to be
+  ## prepended here.
   ## After an inline viewport, the cursor first goes below it, once.
   ##
   ## Raises only on cancellation. A chronos cancel replaces the remaining
@@ -1477,7 +1446,7 @@ proc suspendInTurn(
   # Before the first wait: a cleanup that comes meanwhile records the cursor.
   terminal.unsure.incl tmHiddenCursor
 
-  # Return to shell mode. A mode added here belongs in `EmergencyResetSeq` too.
+  # Return to shell mode.
   # The first write sends the reset a cut frame needs, so nothing is prepended.
   let stop = new(StreamStop)
   while not (await terminal.writeCursorResetAsync(stop = stop)):

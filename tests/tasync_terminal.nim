@@ -2953,6 +2953,33 @@ suite "AsyncTerminal Cleanup":
     terminal.cleanup()
     check not terminal.alternateScreen
 
+  test "cleanup, cleanupAsync and suspendAsync turn off the modes in one order":
+    for run in 0 .. 2:
+      let terminal = createTestTerminal()
+      discard captureStdout(
+        proc() =
+          terminal.enableAlternateScreen()
+          terminal.enableMouse()
+          terminal.enableBracketedPaste()
+          terminal.enableFocusEvents()
+          terminal.enableSyncOutput()
+      )
+
+      let output = captureStdout(
+        proc() =
+          case run
+          of 0:
+            terminal.cleanup()
+          of 1:
+            waitFor terminal.cleanupAsync()
+          else:
+            waitFor terminal.suspendAsync()
+      )
+      checkpoint("run " & $run)
+      check output ==
+        ShowCursorSeq & SyncOutputDisable & FocusEventsDisable & BracketedPasteDisable &
+        disableMouseMode(MouseSGR) & AlternateScreenExit
+
 suite "AsyncTerminal emergencyRestore":
   test "emergencyRestore resets all toggleable flags":
     let terminal = createTestTerminal()
