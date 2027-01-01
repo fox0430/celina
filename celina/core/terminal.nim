@@ -538,6 +538,31 @@ proc reanchorInline*(terminal: Terminal) =
     planBottom(terminal.screen.cursorRow, termHeight, terminal.inlineHeight)
   )
 
+proc disableMode(terminal: Terminal, mode: TerminalMode) =
+  case mode
+  of tmAlternateScreen:
+    terminal.disableAlternateScreen()
+  of tmRawMode:
+    terminal.disableRawMode()
+  of tmMouse:
+    terminal.disableMouse()
+  of tmBracketedPaste:
+    terminal.disableBracketedPaste()
+  of tmFocusEvents:
+    terminal.disableFocusEvents()
+  of tmSyncOutput:
+    terminal.disableSyncOutput()
+  of tmHiddenCursor:
+    showCursor()
+
+proc disableAllModes(terminal: Terminal) =
+  ## Each step is guarded, so one failure cannot skip the rest.
+  for mode in countdown(TerminalMode.high, TerminalMode.low):
+    try:
+      terminal.disableMode(mode)
+    except CatchableError:
+      discard
+
 proc cleanup*(terminal: Terminal) =
   ## Cleanup terminal, restoring original settings.
   ## Best effort - each step is guarded individually so a single failure
@@ -545,10 +570,8 @@ proc cleanup*(terminal: Terminal) =
   ##
   ## Disable order is the reverse of `setup` (LIFO): raw mode is restored
   ## before leaving the alternate screen so that the final `tcsetattr` runs
-  ## while the program-mode screen is still active. Callers that need a
-  ## different order should not reorder these lines piecemeal — the policy
-  ## lives here so app-level wrappers can delegate to it. A mode added here
-  ## belongs in `EmergencyResetSeq` too.
+  ## while the program-mode screen is still active. The order is the
+  ## reverse of `TerminalMode`, shared with `suspend` and `EmergencyResetSeq`.
   ##
   ## The first write sends the reset a cut frame needs (OSC 8, SGR, the
   ## synchronized output block), so nothing has to be prepended here. After an
@@ -564,20 +587,7 @@ proc cleanup*(terminal: Terminal) =
     tryWrite(terminal.screen.takeExitMove())
   guard:
     terminal.screen.writeCursorReset(writeWithRetry(bytes))
-  guard:
-    showCursor()
-  guard:
-    terminal.disableSyncOutput()
-  guard:
-    terminal.disableFocusEvents()
-  guard:
-    terminal.disableBracketedPaste()
-  guard:
-    terminal.disableMouse()
-  guard:
-    terminal.disableRawMode()
-  guard:
-    terminal.disableAlternateScreen()
+  terminal.disableAllModes()
 
 proc emergencyRestore*(terminal: Terminal) =
   ## Restore the terminal from a signal handler or crash hook, where a frame
@@ -704,19 +714,13 @@ proc suspend*(terminal: Terminal) =
   terminal.suspendState.suspendedFocusEvents = terminal.focusEventsEnabled
   terminal.suspendState.suspendedSyncOutput = terminal.syncOutputEnabled
 
-  # Return to shell mode. A mode added here belongs in `EmergencyResetSeq` too.
+  # Return to shell mode.
   # The first write sends the reset a cut frame needs, so nothing is prepended.
   try:
     terminal.screen.writeCursorReset(writeWithRetry(bytes))
-    showCursor()
   except CatchableError:
     discard
-  terminal.disableSyncOutput()
-  terminal.disableFocusEvents()
-  terminal.disableBracketedPaste()
-  terminal.disableMouse()
-  terminal.disableRawMode()
-  terminal.disableAlternateScreen()
+  terminal.disableAllModes()
 
   terminal.suspendState.isSuspended = true
 

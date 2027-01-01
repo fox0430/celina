@@ -881,6 +881,40 @@ suite "Terminal Module Tests":
       terminal.cleanup()
       check not terminal.alternateScreen
 
+    test "cleanup and suspend turn off the same modes in the same order":
+      when defined(posix):
+        let p = redirectStdoutToPipe()
+        if p.saved == -1:
+          skip()
+        defer:
+          restoreStdout(p)
+
+        for suspends in [false, true]:
+          let terminal = newTerminal()
+          terminal.enableAlternateScreen()
+          terminal.enableMouse()
+          terminal.enableBracketedPaste()
+          terminal.enableFocusEvents()
+          terminal.enableSyncOutput()
+          discard readFromPipe(p.rfd, 4096)
+
+          if suspends:
+            terminal.suspend()
+          else:
+            terminal.cleanup()
+          let output = readFromPipe(p.rfd, 4096)
+
+          check output ==
+            ShowCursorSeq & SyncOutputDisable & FocusEventsDisable &
+            BracketedPasteDisable & disableMouseMode(MouseSGR) & AlternateScreenExit
+      else:
+        skip()
+
+    test "raw mode is restored between the mouse and the alternate screen":
+      # It writes nothing, so the output above cannot show its place.
+      check tmAlternateScreen < tmRawMode
+      check tmRawMode < tmMouse
+
   suite "Cursor style reset":
     proc drawBar(terminal: Terminal) =
       terminal.drawWithCursor(newBuffer(4, 2), 0, 0, true, SteadyBar)

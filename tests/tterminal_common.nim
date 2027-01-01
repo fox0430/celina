@@ -1462,13 +1462,10 @@ suite "Terminal Common Module Tests":
           check outcome == roClosed
 
 suite "EmergencyResetSeq":
-  test "Turns off every mode a terminal can be left in":
-    for sequence in [
-      SyncOutputDisable, FocusEventsDisable, BracketedPasteDisable, ShowCursorSeq
-    ]:
-      check sequence in EmergencyResetSeq
-    for (_, disable) in MouseSequences:
-      check disable in EmergencyResetSeq
+  test "Turns off every mode in the order of cleanup":
+    check EmergencyResetSeq ==
+      "\x18\e\\\e[0m\e]8;;\e\\" & "\e[?25h" & "\e[?2026l" & "\e[?1004l" & "\e[?2004l" &
+      "\e[?1006l\e[?1003l\e[?1002l\e[?1000l\e[?9l"
 
   test "Resets attributes and closes an open hyperlink":
     check "\e[0m" in EmergencyResetSeq

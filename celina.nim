@@ -98,7 +98,7 @@ export terminal except anchorInline, reanchorInline, viewportSize
 export terminal_common except
   appendCursorCommands, showsCursor, needsFullRender, AbortPartialSeq,
   ResetAndClearScreenSeq, makeResetAndClearBelowSeq, EmergencyAltScreenTail,
-  ReadOutcome, classifyReadResult, canQueryCursor
+  ReadOutcome, classifyReadResult, canQueryCursor, TerminalMode, ModeSequences
 
 export async_backend, hasAsyncSupport, hasChronos, hasAsyncDispatch
 
@@ -109,4 +109,4 @@ when hasAsyncSupport:
   export async_terminal except
     anchorInlineAsync, reanchorInlineAsync, viewportSize, dropExitMove, cleanupCount,
     raiseIfCleanedSince, withTurn, isLent, isWithOther, reclaim, reclaimForSetup,
-    resumeInTurn, turnOnInTurn, owesModes, settleOwedAsync, whileOurs, TerminalMode
+    resumeInTurn, turnOnInTurn, owesModes, settleOwedAsync, whileOurs
